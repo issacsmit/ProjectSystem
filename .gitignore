@@ -1,0 +1,25 @@
+# Local backup snapshots are redundant with Git history.
+_Backups/
+
+# Isolated implementation worktrees and subagent coordination artifacts.
+.worktrees/
+.superpowers/
+.workbuddy/
+
+# Local planning, issue-tracker, and feedback artifacts.
+.scratch/
+
+# Legacy per-machine configuration. V1 stores state under LocalAppData.
+/config.json
+
+# Runtime and editor residue.
+*.log
+*.tmp
+*.bak
+*.swp
+*.pid
+
+# Windows/macOS filesystem metadata.
+Thumbs.db
+Desktop.ini
+.DS_Store
