@@ -9,7 +9,8 @@
 [CmdletBinding()]
 param(
     [string]$ProjectsRoot = '',
-    [string]$ProgramRoot = $PSScriptRoot,
+    [string]$ProgramRoot = '',
+    [string]$PayloadRoot = '',
     [string]$DesktopPath = '',
     [string]$SettingsPath = '',
     [string]$LocalStateRoot = '',
@@ -445,6 +446,8 @@ function Remove-ProjectSystemStagingResidualsByHandle {
 
 $initializationAttempted = $false
 $setupCommitted = $false
+$createdProgramRootThisSession = $false
+$pendingFirstPublish = $false
 $stagingRecords = [System.Collections.Generic.List[object]]::new()
 $publishedFinalPaths = [System.Collections.Generic.List[string]]::new()
 $shortcutStagingDirectory = $null
@@ -455,11 +458,45 @@ try {
         throw "需要 PowerShell 7 或更高版本；当前版本为 $($PSVersionTable.PSVersion)。未创建任何设置、项目目录或快捷方式。"
     }
 
-    if (-not $ProgramRoot) {
-        $ProgramRoot = $PSScriptRoot
+    if ([string]::IsNullOrWhiteSpace($PayloadRoot)) {
+        $PayloadRoot = $PSScriptRoot
     }
-    $ProgramRoot = [IO.Path]::GetFullPath($ProgramRoot)
-    $modulePath = Join-Path $ProgramRoot "ProjectSystem.psm1"
+    $PayloadRoot = [IO.Path]::GetFullPath($PayloadRoot)
+    $distributionLoader = Join-Path $PayloadRoot (Join-Path 'src' (Join-Path 'Distribution' 'Loader.ps1'))
+    if (Test-Path -LiteralPath $distributionLoader -PathType Leaf) {
+        . $distributionLoader
+        if ([string]::IsNullOrWhiteSpace($ProgramRoot)) {
+            $ProgramRoot = Get-ProjectSystemDefaultProgramRoot
+        }
+        $ProgramRoot = [IO.Path]::GetFullPath($ProgramRoot)
+        $publishDecision = Resolve-ProjectSystemInstallerPublishDecision -PayloadRoot $PayloadRoot -ProgramRoot $ProgramRoot
+        switch ([string]$publishDecision.Action) {
+            'FirstPublish' {
+                $pendingFirstPublish = $true
+            }
+            'RepairSettings' {
+                Write-Step "已验证同版本安装，仅补齐设置与快捷方式。"
+            }
+            'ConfigureOnly' {
+                # In-place / injected source tree. Keep historical configure-only behavior.
+            }
+            'PromptUpdate' {
+                throw "目标目录已是已验证的不同版本（$($publishDecision.Identity.Version)）。请使用检查更新或更新流程，安装器不会覆盖程序文件。"
+            }
+            default {
+                throw "目标目录已存在且无法证明属于 ProjectSystem，拒绝覆盖：$ProgramRoot"
+            }
+        }
+    }
+    else {
+        if ([string]::IsNullOrWhiteSpace($ProgramRoot)) {
+            $ProgramRoot = $PSScriptRoot
+        }
+        $ProgramRoot = [IO.Path]::GetFullPath($ProgramRoot)
+    }
+    $payloadModule = Join-Path $PayloadRoot "ProjectSystem.psm1"
+    $programModule = Join-Path $ProgramRoot "ProjectSystem.psm1"
+    $modulePath = if (Test-Path -LiteralPath $payloadModule -PathType Leaf) { $payloadModule } else { $programModule }
     if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
         throw "找不到模块：$modulePath。请确认程序文件已放在 $ProgramRoot。"
     }
@@ -502,8 +539,9 @@ try {
         throw "桌面快捷方式目录不存在：$DesktopPath"
     }
 
+    $payloadLauncher = Join-Path $PayloadRoot "ProjectLauncher.ps1"
     $launcher = Join-Path $ProgramRoot "ProjectLauncher.ps1"
-    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $payloadLauncher -PathType Leaf) -and -not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
         throw "找不到启动器：$launcher"
     }
     $pwshPath = (Get-Command pwsh.exe -ErrorAction Stop).Source
@@ -548,6 +586,14 @@ try {
     }
 
     Write-Step "已确认项目根目录：$($rootCheck.RootPath)"
+    if ($pendingFirstPublish) {
+        Write-Step "首次发布程序文件到 $ProgramRoot"
+        Publish-ProjectSystemPayloadToProgramRoot -PayloadRoot $PayloadRoot -ProgramRoot $ProgramRoot
+        $createdProgramRootThisSession = $true
+        # === PROJECTSYSTEM_AFTER_PROGRAM_PUBLISH ===
+        Remove-Module ProjectSystem -Force -ErrorAction SilentlyContinue
+        Import-Module (Join-Path $ProgramRoot 'ProjectSystem.psm1') -Force
+    }
     $initializationAttempted = $true
     $state = Initialize-ProjectSystemSettings -ProjectRoot $rootCheck.RootPath -SettingsPath $SettingsPath
     if ($state.Mode -ne "Ready") {
@@ -584,6 +630,9 @@ try {
 catch {
     Write-Host ""
     Write-Host "安装失败：$($_.Exception.Message)" -ForegroundColor Red
+    if ($createdProgramRootThisSession) {
+        Write-Host "程序目录已按本次发布落盘；后续步骤失败，不会删除无法证明仍属于本次发布的 ProgramRoot。请检查 $ProgramRoot 后重试安装以补齐设置或快捷方式。" -ForegroundColor Yellow
+    }
     if ($setupCommitted) {
         $cleanupFailures = @(Remove-ProjectSystemStagingResidualsByHandle -StagingRecords $stagingRecords.ToArray())
         if ($publishedFinalPaths.Count -gt 0) {
