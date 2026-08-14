@@ -692,10 +692,202 @@ function Invoke-LauncherBusyAction {
     }
 }
 
+function Get-LauncherUpdateAvailableChoices {
+    return @('稍后', '查看发布说明', '下载并更新')
+}
+
+function Convert-LauncherUpdateCheckStatusToUi {
+    param([Parameter(Mandatory)][string]$Status)
+    switch ($Status) {
+        'UpToDate' { return [pscustomobject]@{ Kind = 'Info'; Text = '已是最新版本。'; ShowChoices = $false } }
+        'UpdateAvailable' { return [pscustomobject]@{ Kind = 'Choice'; Text = '发现新版本。'; ShowChoices = $true; Choices = @(Get-LauncherUpdateAvailableChoices) } }
+        'NetworkFailure' { return [pscustomobject]@{ Kind = 'Error'; Text = '检查更新失败：网络不可用。'; ShowChoices = $false } }
+        'RateLimited' { return [pscustomobject]@{ Kind = 'Error'; Text = '检查更新失败：GitHub 接口限流。'; ShowChoices = $false } }
+        'InstallUnverifiable' { return [pscustomobject]@{ Kind = 'Error'; Text = '当前运行目录不是可验证的正式安装，无法在线更新；源码工作区请安装正式 Release 后再试。'; ShowChoices = $false } }
+        'Incompatible' { return [pscustomobject]@{ Kind = 'Error'; Text = '发现的版本与当前安装不兼容。'; ShowChoices = $false } }
+        default { return [pscustomobject]@{ Kind = 'Error'; Text = "检查更新失败：$Status"; ShowChoices = $false } }
+    }
+}
+
+function New-LauncherUpdateAvailablePrompt {
+    param(
+        [string]$Title = '检查更新',
+        [string]$Body = '发现新版本。'
+    )
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = $Title
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.ClientSize = New-Object System.Drawing.Size(420, 160)
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.ShowInTaskbar = $false
+
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $Body
+    $label.SetBounds(16, 16, 388, 56)
+    $dialog.Controls.Add($label)
+
+    $choices = @(Get-LauncherUpdateAvailableChoices)
+    $btnLater = New-Object System.Windows.Forms.Button
+    $btnLater.Name = 'btnUpdateLater'
+    $btnLater.Text = $choices[0]
+    $btnLater.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnLater.SetBounds(16, 96, 120, 32)
+    $dialog.Controls.Add($btnLater)
+
+    $btnNotes = New-Object System.Windows.Forms.Button
+    $btnNotes.Name = 'btnUpdateNotes'
+    $btnNotes.Text = $choices[1]
+    $btnNotes.DialogResult = [System.Windows.Forms.DialogResult]::Ignore
+    $btnNotes.SetBounds(150, 96, 120, 32)
+    $dialog.Controls.Add($btnNotes)
+
+    $btnUpdate = New-Object System.Windows.Forms.Button
+    $btnUpdate.Name = 'btnUpdateNow'
+    $btnUpdate.Text = $choices[2]
+    $btnUpdate.DialogResult = [System.Windows.Forms.DialogResult]::Yes
+    $btnUpdate.SetBounds(284, 96, 120, 32)
+    $dialog.Controls.Add($btnUpdate)
+
+    $dialog.CancelButton = $btnLater
+    return $dialog
+}
+
+function Start-LauncherPwshProcess {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]]$ArgumentList,
+        [switch]$Wait,
+        [switch]$RedirectStandardOutput
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = [bool]$RedirectStandardOutput
+    $psi.RedirectStandardError = [bool]$RedirectStandardOutput
+    foreach ($arg in @($ArgumentList)) {
+        [void]$psi.ArgumentList.Add([string]$arg)
+    }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) {
+        throw 'Failed to start pwsh.'
+    }
+    if ($Wait) {
+        $proc.WaitForExit()
+    }
+    return $proc
+}
+
+function New-LauncherUpdateHandshakePath {
+    $temp = [IO.Path]::GetTempPath()
+    $name = 'ProjectSystem-handshake-' + [guid]::NewGuid().ToString('N') + '.json'
+    return [IO.Path]::GetFullPath((Join-Path $temp $name))
+}
+
+function Start-LauncherFormalUpdateProcess {
+    param(
+        [Parameter(Mandatory)][string]$MaintenancePath,
+        [Parameter(Mandatory)][string]$ProgramRoot,
+        [Parameter(Mandatory)][string]$SettingsPath,
+        [string]$ReleaseId = '',
+        [string]$Tag = '',
+        [string]$AssetId = '',
+        [string]$Digest = '',
+        [string]$FixtureRoot = '',
+        [int]$WaitForPid = 0,
+        [string]$HandshakePath = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($HandshakePath)) {
+        $HandshakePath = New-LauncherUpdateHandshakePath
+    }
+    $args = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @(
+            '-NoProfile', '-File', $MaintenancePath,
+            '-Action', 'Update',
+            '-ProgramRoot', $ProgramRoot,
+            '-SettingsPath', $SettingsPath,
+            '-ConfirmUpdate',
+            '-ShowProgress',
+            '-RestartHome',
+            '-HandshakePath', $HandshakePath
+        )) { [void]$args.Add($item) }
+    if ($WaitForPid -gt 0) { [void]$args.Add('-WaitForPid'); [void]$args.Add([string]$WaitForPid) }
+    if (-not [string]::IsNullOrWhiteSpace($ReleaseId)) { [void]$args.Add('-ExpectedReleaseId'); [void]$args.Add($ReleaseId) }
+    if (-not [string]::IsNullOrWhiteSpace($Tag)) { [void]$args.Add('-ExpectedTag'); [void]$args.Add($Tag) }
+    if (-not [string]::IsNullOrWhiteSpace($AssetId)) { [void]$args.Add('-ExpectedAssetId'); [void]$args.Add($AssetId) }
+    if (-not [string]::IsNullOrWhiteSpace($Digest)) { [void]$args.Add('-ExpectedDigest'); [void]$args.Add($Digest) }
+    if (-not [string]::IsNullOrWhiteSpace($FixtureRoot)) { [void]$args.Add('-FixtureRoot'); [void]$args.Add($FixtureRoot) }
+    [void]$args.Add('-Json')
+    $proc = Start-LauncherPwshProcess -ArgumentList @($args.ToArray())
+    return [pscustomobject]@{
+        Process        = $proc
+        HandshakePath  = $HandshakePath
+    }
+}
+
+function Read-LauncherUpdateHandshake {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
+function Remove-LauncherUpdateHandshake {
+    param([AllowEmptyString()][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    try {
+        $full = [IO.Path]::GetFullPath($Path)
+        $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+        $leaf = Split-Path -Leaf $full
+        if (-not $full.StartsWith($temp + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            return
+        }
+        if (-not ($leaf.StartsWith('ProjectSystem-handshake-', [StringComparison]::OrdinalIgnoreCase) -and $leaf.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase))) {
+            return
+        }
+        if ([IO.File]::Exists($full)) {
+            [IO.File]::Delete($full)
+        }
+    }
+    catch {
+    }
+}
+
+function Convert-LauncherUpdateChoiceResult {
+    param($DialogResult)
+    switch ($DialogResult) {
+        ([System.Windows.Forms.DialogResult]::Yes) { return 'Update' }
+        ([System.Windows.Forms.DialogResult]::Ignore) { return 'Notes' }
+        default { return 'Later' }
+    }
+}
+
+function Convert-LauncherUpdateCheckJson {
+    param([AllowNull()][AllowEmptyString()][string]$Json)
+    if ([string]::IsNullOrWhiteSpace($Json)) {
+        throw 'Update check produced no JSON.'
+    }
+    $trimmed = $Json.Trim()
+    $start = $trimmed.IndexOf('{')
+    $end = $trimmed.LastIndexOf('}')
+    if ($start -lt 0 -or $end -lt $start) {
+        throw "Update check output is not JSON: $trimmed"
+    }
+    return ($trimmed.Substring($start, $end - $start + 1) | ConvertFrom-Json)
+}
+
 function New-LauncherForm {
     param(
         [string]$Root,
-        [Parameter(Mandatory)][string]$SettingsPath
+        [Parameter(Mandatory)][string]$SettingsPath,
+        [string]$MaintenancePath = '',
+        [ValidateRange(1, 3600)][int]$UpdateCheckTimeoutSeconds = 45,
+        [ValidateRange(1, 3600)][int]$UpdateHandshakeTimeoutSeconds = 30,
+        [scriptblock]$UpdateChoiceProvider = $null
     )
 
     # --- Modern custom-drawn controls (compiled once per process; guard keeps AST-extracted test contexts safe) ---
@@ -1064,6 +1256,18 @@ namespace ProjectSystemUi {
     $btnInbox = & $newFlatButton '收件箱' 'btnInbox' 0 0 90 32 $false 'Top, Left'
     $pnlHeader.Controls.Add($btnInbox)
 
+    $btnCheckUpdate = & $newFlatButton '检查更新' 'btnCheckUpdate' 0 0 108 32 $false 'Top, Left'
+    $pnlHeader.Controls.Add($btnCheckUpdate)
+
+    $lblUpdateStatus = New-Object System.Windows.Forms.Label
+    $lblUpdateStatus.Name = 'lblUpdateStatus'
+    $lblUpdateStatus.Text = ''
+    $lblUpdateStatus.AutoSize = $true
+    $lblUpdateStatus.Font = $fontSmall
+    $lblUpdateStatus.ForeColor = $uiMuted
+    $lblUpdateStatus.BackColor = $uiCard
+    $pnlHeader.Controls.Add($lblUpdateStatus)
+
     $pnlHeaderRule = New-Object System.Windows.Forms.Panel
     $pnlHeaderRule.Height = 1
     $pnlHeaderRule.BackColor = [System.Drawing.Color]::FromArgb(219, 223, 230)
@@ -1324,8 +1528,16 @@ namespace ProjectSystemUi {
         $lblAppSub.Location = New-Object System.Drawing.Point((& $sc 22), (& $sc 40))
         $hdrBtnW = & $sc 90
         $hdrBtnH = & $sc 32
+        $hdrCheckW = [Math]::Max((& $sc 108), ([System.Windows.Forms.TextRenderer]::MeasureText($btnCheckUpdate.Text, $fontBase).Width + (& $sc 24)))
         $btnInbox.SetBounds(($cw - $pad - $hdrBtnW), [int](($headerH - $hdrBtnH) / 2), $hdrBtnW, $hdrBtnH)
         $btnRefresh.SetBounds(($btnInbox.Left - (& $sc 8) - $hdrBtnW), [int](($headerH - $hdrBtnH) / 2), $hdrBtnW, $hdrBtnH)
+        $btnCheckUpdate.SetBounds(($btnRefresh.Left - (& $sc 8) - $hdrCheckW), [int](($headerH - $hdrBtnH) / 2), $hdrCheckW, $hdrBtnH)
+        if (-not [string]::IsNullOrWhiteSpace($lblUpdateStatus.Text)) {
+            $lblUpdateStatus.Location = New-Object System.Drawing.Point(
+                [Math]::Max((& $sc 160), ($btnCheckUpdate.Left - (& $sc 12) - $lblUpdateStatus.PreferredWidth)),
+                [int](($headerH - $lblUpdateStatus.PreferredHeight) / 2)
+            )
+        }
         $pnlHeaderRule.SetBounds(0, $headerH, $cw, 1)
 
         $searchY = $headerH + (& $sc 14)
@@ -1695,6 +1907,268 @@ namespace ProjectSystemUi {
     }.GetNewClosure()
 
     $btnRefresh.Add_Click({ & $updateAllLists -RefreshTemplates }.GetNewClosure())
+
+    # These timers must be created in the form factory scope. A Timer created inside
+    # a PowerShell event callback and then wired through another GetNewClosure loses
+    # its effective callback lifetime after the outer callback returns.
+    $updateCheckSession = @{
+        CheckProcess       = $null
+        CheckStarted       = $null
+        MaintenancePath    = ''
+        UpdateProcess      = $null
+        HandshakePath      = ''
+        HandshakeStarted   = $null
+        AuthorizedToClose  = $false
+    }
+    $checkUpdateTimer = New-Object System.Windows.Forms.Timer
+    $checkUpdateTimer.Interval = 200
+    $updateHandshakeTimer = New-Object System.Windows.Forms.Timer
+    $updateHandshakeTimer.Interval = 200
+
+    $resolveMaintenancePath = {
+        if (-not [string]::IsNullOrWhiteSpace($MaintenancePath)) {
+            return [IO.Path]::GetFullPath($MaintenancePath)
+        }
+        $candidate = Join-Path $ProgramRoot 'ProjectSystem-Maintenance.ps1'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return [IO.Path]::GetFullPath($candidate)
+        }
+        $candidate = Join-Path $PSScriptRoot 'ProjectSystem-Maintenance.ps1'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return [IO.Path]::GetFullPath($candidate)
+        }
+        return ''
+    }.GetNewClosure()
+
+    $stopLauncherChildProcess = {
+        param($Process, [bool]$KillIfRunning)
+        if ($null -eq $Process) { return }
+        try {
+            if ($KillIfRunning -and -not $Process.HasExited) {
+                $Process.Kill($true)
+                [void]$Process.WaitForExit(5000)
+            }
+        }
+        catch { }
+        try { $Process.Dispose() } catch { }
+    }.GetNewClosure()
+
+    $resetCheckUi = {
+        param([string]$Text)
+        $lblUpdateStatus.Text = $Text
+        $lblUpdateStatus.Visible = $true
+        $btnCheckUpdate.Enabled = $true
+        & $layoutHome
+    }.GetNewClosure()
+
+    $finishPendingUpdate = {
+        param([string]$Text, [bool]$KillProcess)
+        $updateHandshakeTimer.Stop()
+        $handshakePath = [string]$updateCheckSession.HandshakePath
+        if (-not [string]::IsNullOrWhiteSpace($handshakePath)) {
+            Remove-LauncherUpdateHandshake -Path $handshakePath
+        }
+        $pendingProcess = $updateCheckSession.UpdateProcess
+        $updateCheckSession.UpdateProcess = $null
+        $updateCheckSession.HandshakePath = ''
+        $updateCheckSession.HandshakeStarted = $null
+        & $stopLauncherChildProcess $pendingProcess $KillProcess
+        & $resetCheckUi $Text
+    }.GetNewClosure()
+
+    $checkUpdateTimer.add_Tick({
+            try {
+                $checkProcess = $updateCheckSession.CheckProcess
+                if ($null -eq $checkProcess) {
+                    $checkUpdateTimer.Stop()
+                    return
+                }
+
+                if ($checkProcess.HasExited) {
+                    $checkUpdateTimer.Stop()
+                    $jsonText = $checkProcess.StandardOutput.ReadToEnd()
+                    $errorText = $checkProcess.StandardError.ReadToEnd()
+                    $updateCheckSession.CheckProcess = $null
+                    & $stopLauncherChildProcess $checkProcess $false
+
+                    try {
+                        $payload = Convert-LauncherUpdateCheckJson -Json $jsonText
+                        $ui = Convert-LauncherUpdateCheckStatusToUi -Status ([string]$payload.status)
+                        $lblUpdateStatus.Text = [string]$ui.Text
+                        if ([bool]$ui.ShowChoices) {
+                            $choice = ''
+                            if ($null -ne $UpdateChoiceProvider) {
+                                $choice = [string](& $UpdateChoiceProvider $payload)
+                            }
+                            else {
+                                $prompt = "发现新版本 $($payload.latestVersion)。`n当前版本：$($payload.installedVersion)"
+                                $choiceDialog = New-LauncherUpdateAvailablePrompt -Body $prompt
+                                try {
+                                    $choice = Convert-LauncherUpdateChoiceResult -DialogResult $choiceDialog.ShowDialog($form)
+                                }
+                                finally {
+                                    $choiceDialog.Dispose()
+                                }
+                            }
+
+                            if ($choice -eq 'Update') {
+                                $updateSession = Start-LauncherFormalUpdateProcess `
+                                    -MaintenancePath ([string]$updateCheckSession.MaintenancePath) `
+                                    -ProgramRoot $ProgramRoot `
+                                    -SettingsPath $SettingsPath `
+                                    -ReleaseId ([string]$payload.releaseId) `
+                                    -Tag ([string]$payload.tag) `
+                                    -AssetId ([string]$payload.assetId) `
+                                    -Digest ([string]$payload.digest) `
+                                    -WaitForPid $PID
+                                $updateCheckSession.UpdateProcess = $updateSession.Process
+                                $updateCheckSession.HandshakePath = $updateSession.HandshakePath
+                                $updateCheckSession.HandshakeStarted = [datetime]::UtcNow
+                                $updateHandshakeTimer.Start()
+                                return
+                            }
+                            if ($choice -eq 'Notes' -and -not [string]::IsNullOrWhiteSpace([string]$payload.htmlUrl)) {
+                                Start-Process -FilePath ([string]$payload.htmlUrl) | Out-Null
+                            }
+                        }
+                        $btnCheckUpdate.Enabled = $true
+                        & $layoutHome
+                    }
+                    catch {
+                        $detail = $_.Exception.Message
+                        if (-not [string]::IsNullOrWhiteSpace($errorText)) {
+                            $detail = "$detail；$($errorText.Trim())"
+                        }
+                        & $resetCheckUi "检查更新失败：$detail"
+                    }
+                    return
+                }
+
+                $startedAt = $updateCheckSession.CheckStarted
+                if ($null -ne $startedAt -and (([datetime]::UtcNow - [datetime]$startedAt).TotalSeconds -gt $UpdateCheckTimeoutSeconds)) {
+                    $checkUpdateTimer.Stop()
+                    $updateCheckSession.CheckProcess = $null
+                    & $stopLauncherChildProcess $checkProcess $true
+                    & $resetCheckUi '检查更新超时。'
+                }
+            }
+            catch {
+                $failedProcess = $updateCheckSession.CheckProcess
+                $updateCheckSession.CheckProcess = $null
+                $checkUpdateTimer.Stop()
+                & $stopLauncherChildProcess $failedProcess $true
+                & $resetCheckUi "检查更新失败：$($_.Exception.Message)"
+            }
+        }.GetNewClosure())
+
+    $updateHandshakeTimer.add_Tick({
+            try {
+                $handshakeProcess = $updateCheckSession.UpdateProcess
+                $handshakePath = [string]$updateCheckSession.HandshakePath
+                $handshake = $null
+                if (-not [string]::IsNullOrWhiteSpace($handshakePath)) {
+                    $handshake = Read-LauncherUpdateHandshake -Path $handshakePath
+                }
+
+                if ($null -ne $handshake -and [bool]$handshake.ok) {
+                    $updateHandshakeTimer.Stop()
+                    Remove-LauncherUpdateHandshake -Path $handshakePath
+                    $updateCheckSession.UpdateProcess = $null
+                    $updateCheckSession.HandshakePath = ''
+                    $updateCheckSession.HandshakeStarted = $null
+                    $updateCheckSession.AuthorizedToClose = $true
+                    & $stopLauncherChildProcess $handshakeProcess $false
+                    $form.Close()
+                    return
+                }
+                if ($null -ne $handshake -and -not [bool]$handshake.ok) {
+                    & $finishPendingUpdate "无法开始更新：$($handshake.detail)" $true
+                    return
+                }
+                if ($null -ne $handshakeProcess -and $handshakeProcess.HasExited) {
+                    & $finishPendingUpdate '更新进程在取得资格前已退出。' $false
+                    return
+                }
+                $handshakeStarted = $updateCheckSession.HandshakeStarted
+                if ($null -ne $handshakeStarted -and (([datetime]::UtcNow - [datetime]$handshakeStarted).TotalSeconds -gt $UpdateHandshakeTimeoutSeconds)) {
+                    & $finishPendingUpdate '更新启动超时，主界面保持打开。' $true
+                }
+            }
+            catch {
+                & $finishPendingUpdate "无法开始更新：$($_.Exception.Message)" $true
+            }
+        }.GetNewClosure())
+
+    $btnCheckUpdate.Add_Click({
+            if ($null -ne $updateCheckSession.CheckProcess -or $null -ne $updateCheckSession.UpdateProcess) {
+                return
+            }
+            $btnCheckUpdate.Enabled = $false
+            $lblUpdateStatus.Text = '正在检查更新…'
+            $lblUpdateStatus.Visible = $true
+            & $layoutHome
+
+            try {
+                $maintenance = [string](& $resolveMaintenancePath)
+                if ([string]::IsNullOrWhiteSpace($maintenance) -or -not (Test-Path -LiteralPath $maintenance -PathType Leaf)) {
+                    & $resetCheckUi '找不到维护脚本。'
+                    return
+                }
+
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                foreach ($argument in @(
+                        '-NoProfile', '-File', $maintenance,
+                        '-Action', 'Check',
+                        '-ProgramRoot', $ProgramRoot,
+                        '-SettingsPath', $SettingsPath,
+                        '-Json', '-TimeoutSeconds', ([string]$UpdateCheckTimeoutSeconds)
+                    )) {
+                    [void]$psi.ArgumentList.Add([string]$argument)
+                }
+
+                $checkProcess = [System.Diagnostics.Process]::Start($psi)
+                if ($null -eq $checkProcess) {
+                    throw 'Failed to start update-check process.'
+                }
+                $updateCheckSession.CheckProcess = $checkProcess
+                $updateCheckSession.CheckStarted = [datetime]::UtcNow
+                $updateCheckSession.MaintenancePath = $maintenance
+                $checkUpdateTimer.Start()
+            }
+            catch {
+                $failedProcess = $updateCheckSession.CheckProcess
+                $updateCheckSession.CheckProcess = $null
+                & $stopLauncherChildProcess $failedProcess $true
+                & $resetCheckUi "检查更新失败：$($_.Exception.Message)"
+            }
+        }.GetNewClosure())
+
+    $form.add_FormClosing({
+            $checkUpdateTimer.Stop()
+            $checkProcess = $updateCheckSession.CheckProcess
+            $updateCheckSession.CheckProcess = $null
+            & $stopLauncherChildProcess $checkProcess $true
+
+            if (-not [bool]$updateCheckSession.AuthorizedToClose) {
+                $updateHandshakeTimer.Stop()
+                $handshakePath = [string]$updateCheckSession.HandshakePath
+                if (-not [string]::IsNullOrWhiteSpace($handshakePath)) {
+                    Remove-LauncherUpdateHandshake -Path $handshakePath
+                }
+                $pendingProcess = $updateCheckSession.UpdateProcess
+                $updateCheckSession.UpdateProcess = $null
+                & $stopLauncherChildProcess $pendingProcess $true
+            }
+        }.GetNewClosure())
+    $form.add_FormClosed({
+            $checkUpdateTimer.Dispose()
+            $updateHandshakeTimer.Dispose()
+        }.GetNewClosure())
     $txtSearch.Add_TextChanged({ & $updateAllLists }.GetNewClosure())
     $cmbArchiveYear.Add_SelectedIndexChanged({ & $updateAllLists }.GetNewClosure())
     $lstProjects.Add_SelectedIndexChanged({ & $updateDetails }.GetNewClosure())
@@ -2094,7 +2568,7 @@ if ($SelfTest) {
                 'cmbArchived', 'btnRestore',
                 'lblStatus',
                 'homeView', 'txtSearch', 'cmbArchiveYear', 'lstProjects', 'pnlDetails',
-                'btnInbox', 'btnPin', 'btnOpen', 'btnRename', 'btnRepair', 'btnTemplate'
+                'btnInbox', 'btnCheckUpdate', 'btnPin', 'btnOpen', 'btnRename', 'btnRepair', 'btnTemplate'
             )
             foreach ($n in $required) {
                 $ctrl = Get-LauncherControlByName -Root $form -Name $n

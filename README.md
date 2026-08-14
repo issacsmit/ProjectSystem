@@ -1,10 +1,31 @@
 # ProjectSystem
 
-一个面向 Windows 的本地项目文件夹管理工具，用来创建、查找、打开和安全整理散落在电脑里的项目。
+一个面向 Windows 的本地优先、文件系统原生项目整理器，用来创建、查找、打开和安全整理散落在电脑里的项目。
+
+无需数据库、账号、云服务或常驻后台进程。ProjectSystem 提供统一的项目主页和一组保守的整理操作，同时让你的目录结构保持透明、可读、可迁移。
 
 ProjectSystem 不接管你的文件：每个项目始终是普通文件夹，项目内容始终是普通文件。即使程序无法启动，你仍然可以在资源管理器中直接访问、备份和整理它们。
 
+![ProjectSystem 项目主页（脱敏示例数据）](docs/assets/project-home-anonymized.png)
+
+*项目主页示例。项目名称与路径均为虚构的脱敏数据。*
+
 > **归档不是备份。** 归档只会改变项目的存放位置和状态，不会生成副本或上传到云端。请使用你信任的备份工具保护整个项目根目录。
+
+## 目录
+
+- [它能做什么](#它能做什么)
+- [系统要求](#系统要求)
+- [快速开始](#快速开始)
+- [日常使用](#日常使用)
+- [模板](#模板)
+- [文件夹与本机数据](#文件夹与本机数据)
+- [安全原则与当前限制](#安全原则与当前限制)
+- [更新](#更新)
+- [卸载](#卸载)
+- [脱敏诊断](#脱敏诊断)
+- [开发与验证](#开发与验证)
+- [许可证](#许可证)
 
 ## 它能做什么
 
@@ -17,7 +38,7 @@ ProjectSystem 不接管你的文件：每个项目始终是普通文件夹，项
 - 使用六个内置模板，也可以直接在模板目录中添加自己的模板
 - 识别缺失、损坏、重复或版本不兼容的项目身份，并限制危险操作
 
-它不提供项目删除、云同步、备份、全文搜索、AI 集成、后台服务、自动更新或遥测。
+它不提供项目删除、云同步、备份、全文搜索、AI 集成、常驻后台服务、后台静默更新或遥测。
 
 ## 系统要求
 
@@ -40,31 +61,29 @@ pwsh -NoProfile -Command '$PSVersionTable.PSVersion'
 
 ## 快速开始
 
-### 1. 获取程序
+### 1. 首次安装（推荐）
 
-下载仓库 ZIP 并解压，或使用 Git 克隆仓库。程序可以放在任意合适的本机目录，不要求固定在某个盘符。
+正式版本固定安装到 `%LOCALAPPDATA%\Programs\ProjectSystem`。先把安装脚本下载到 TEMP，再执行：
 
-### 2. 准备项目根目录
-
-在本机固定 NTFS 磁盘上准备一个已经存在的普通文件夹，例如：
-
-```text
-D:\MyProjects
+```powershell
+$p=Join-Path $env:TEMP 'ProjectSystem-Install.ps1'; Invoke-WebRequest 'https://github.com/issacsmit/ProjectSystem/releases/latest/download/Bootstrap-ProjectSystem.ps1' -OutFile $p; pwsh -NoProfile -File $p -Mode Install
 ```
 
-这个路径只是示例。安装器不会自行选择 `D:\Projects`，也不会扫描磁盘猜测你的项目位置。
+先落盘再运行，是为了让你能查看脚本内容。这是可观察边界，不是代码签名保证。
 
-### 3. 安装
+脚本会向你确认一个已经存在的、本机固定 NTFS 磁盘上的普通文件夹作为项目根目录。安装器不会自行选择 `D:\Projects`，也不会扫描磁盘猜测你的项目位置。
 
-双击 `Setup.cmd`，然后按提示输入并确认项目根目录。安装器会检查 PowerShell、磁盘类型、目录边界和写入条件，通过后才创建设置与项目库布局。
+### 2. 离线 Release ZIP
 
-也可以在 PowerShell 7 中执行：
+也可以下载 GitHub Release 中的 `ProjectSystem-vX.Y.Z.zip` 与 `.sha256`，解压后双击 `Setup.cmd`，或：
 
 ```powershell
 pwsh -NoProfile -File .\Install-ProjectSystem.ps1 `
   -ProjectsRoot "D:\MyProjects" `
   -Confirmed
 ```
+
+路径 `D:\MyProjects` 只是示例。
 
 安装完成后，桌面会出现三个入口：
 
@@ -178,18 +197,32 @@ ProjectSystem 不会自动添加 `(2)`、合并目录或覆盖同名目标。创
 
 ## 更新
 
-ProjectSystem 不会后台自动更新。更新脚本只处理程序目录与本机状态，不应触碰项目库和项目内身份文件：
+ProjectSystem 不会后台自动更新。主页标题区的“检查更新”会在独立的 `pwsh -NoProfile` 进程中查询 GitHub 最新正式 Release；发现新版本后可以选择稍后、查看发布说明或下载并更新。
+
+正式在线更新只接受 `immutable=true`、非 draft/prerelease、并带 sha256 asset digest 的 Release。已验证的 1.x 可以直升最新 1.x。没有发布清单的源码目录不支持一键正式更新。
+
+更新只处理程序目录与本机状态，永不写入项目库、模板或项目内 `ProjectSystem.json`。失败时程序目录和本机状态会成对精确回滚。
+
+在线更新的成对备份默认写在与程序目录、本机状态和项目库分离的固定位置：
+
+```text
+%LOCALAPPDATA%\ProjectSystem-UpdateBackups
+```
+
+下载和解压使用独立的 TEMP 目录；备份不会随 TEMP 一起删除。可用 `-BackupRoot` 改到其他分离目录。
+
+离线更新仍可使用已解压的程序目录：
 
 ```powershell
 pwsh -NoProfile -File .\Update-ProjectSystem.ps1 `
-  -ProgramRoot "D:\Apps\ProjectSystem" `
+  -ProgramRoot "$env:LOCALAPPDATA\Programs\ProjectSystem" `
   -LocalStateRoot "$env:LOCALAPPDATA\ProjectSystem" `
-  -BackupRoot "$env:TEMP\ProjectSystem-UpdateBackup" `
+  -BackupRoot "$env:LOCALAPPDATA\ProjectSystem-UpdateBackups" `
   -SourceProgramRoot "D:\Downloads\ProjectSystem-New" `
   -Confirm
 ```
 
-路径仅为示例。更新会先暂存、备份和验证；发布失败时会尝试精确恢复原程序文件。
+路径仅为示例。更新会先重新读取目标 Release（在线路径）、暂存、备份和验证；发布或自检失败时会尝试把程序与本机状态成对恢复到更新前。若自动回滚失败，结果状态为 `RollbackFailed`，备份目录会保留。可把其中的 `program-*` 与 `local-state-*` 拷回对应位置；项目库无需改动。
 
 ## 卸载
 
@@ -197,7 +230,7 @@ pwsh -NoProfile -File .\Update-ProjectSystem.ps1 `
 
 ```powershell
 pwsh -NoProfile -File .\Uninstall-ProjectSystem.ps1 `
-  -ProgramRoot "D:\Apps\ProjectSystem" `
+  -ProgramRoot "$env:LOCALAPPDATA\Programs\ProjectSystem" `
   -DesktopPath ([Environment]::GetFolderPath('Desktop')) `
   -LocalStateRoot "$env:LOCALAPPDATA\ProjectSystem"
 ```
@@ -226,11 +259,11 @@ $preview.Text
 pwsh -NoProfile -File .\Verify-ProjectSystem.ps1
 ```
 
-当前主分支已通过全部 92 项自动验收：
+当前版本已通过全部 131 项自动验收：
 
 ```text
-TOTAL=92
-PASSED=92
+TOTAL=131
+PASSED=131
 FAILED=0
 ```
 

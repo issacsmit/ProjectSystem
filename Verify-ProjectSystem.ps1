@@ -2228,7 +2228,21 @@ Write-Output "ABI_OK root4=$([int]$l4.RootDirectoryOffset) len4=$([int]$l4.FileN
             }
             return [System.Windows.Forms.DialogResult]::OK
         }
-        foreach ($helperName in @('Assert-LauncherStructureReady', 'Invoke-LauncherBusyAction', 'New-LauncherForm')) {
+        foreach ($helperName in @(
+                'Assert-LauncherStructureReady',
+                'Invoke-LauncherBusyAction',
+                'Get-LauncherUpdateAvailableChoices',
+                'Convert-LauncherUpdateCheckStatusToUi',
+                'New-LauncherUpdateAvailablePrompt',
+                'Start-LauncherPwshProcess',
+                'New-LauncherUpdateHandshakePath',
+                'Start-LauncherFormalUpdateProcess',
+                'Read-LauncherUpdateHandshake',
+                'Remove-LauncherUpdateHandshake',
+                'Convert-LauncherUpdateChoiceResult',
+                'Convert-LauncherUpdateCheckJson',
+                'New-LauncherForm'
+            )) {
             $helperAst = $launcherAst.Find({
                     param($Node)
                     $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -6299,7 +6313,21 @@ Write-Output "ABI_OK root4=$([int]$l4.RootDirectoryOffset) len4=$([int]$l4.FileN
         if ($parseErrors.Count -gt 0) {
             throw "启动器语法解析失败：$($parseErrors[0].Message)"
         }
-        foreach ($helperName in @('Assert-LauncherStructureReady', 'Invoke-LauncherBusyAction', 'New-LauncherForm')) {
+        foreach ($helperName in @(
+                'Assert-LauncherStructureReady',
+                'Invoke-LauncherBusyAction',
+                'Get-LauncherUpdateAvailableChoices',
+                'Convert-LauncherUpdateCheckStatusToUi',
+                'New-LauncherUpdateAvailablePrompt',
+                'Start-LauncherPwshProcess',
+                'New-LauncherUpdateHandshakePath',
+                'Start-LauncherFormalUpdateProcess',
+                'Read-LauncherUpdateHandshake',
+                'Remove-LauncherUpdateHandshake',
+                'Convert-LauncherUpdateChoiceResult',
+                'Convert-LauncherUpdateCheckJson',
+                'New-LauncherForm'
+            )) {
             $helperAst = $launcherAst.Find({
                     param($Node)
                     $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -6366,6 +6394,1418 @@ Write-Output "ABI_OK root4=$([int]$l4.RootDirectoryOffset) len4=$([int]$l4.FileN
         if ($null -ne $interactionForm) {
             $interactionForm.Dispose()
         }
+    }
+
+    # ---------- 24b. Real update-check timer lifetime ----------
+    Write-Host '--- 24b. Update-check timer lifetime ---'
+    $updateTimerForm = $null
+    $updateTimerDriver = $null
+    try {
+        $updateTimerArea = Join-Path $testRoot 'gui-update-timer'
+        New-Item -ItemType Directory -Path $updateTimerArea -Force | Out-Null
+        $updateTimerStub = Join-Path $updateTimerArea 'Maintenance-Stub.ps1'
+        $updateTimerStubSource = @'
+#Requires -Version 7.0
+param(
+    [string]$Action,
+    [string]$ProgramRoot,
+    [string]$SettingsPath,
+    [switch]$Json,
+    [int]$TimeoutSeconds
+)
+[pscustomobject][ordered]@{
+    ok = $false
+    status = 'InstallUnverifiable'
+    statusText = '安装不可验证'
+    installedVersion = ''
+    latestVersion = ''
+    releaseId = ''
+    tag = ''
+    assetId = ''
+    digest = ''
+    htmlUrl = ''
+    userMessage = '当前安装无法验证。'
+    technicalDetail = 'ProjectSystem.release.json is missing'
+    rolledBack = $false
+    backupPath = ''
+} | ConvertTo-Json -Compress
+'@
+        [IO.File]::WriteAllText($updateTimerStub, $updateTimerStubSource, [Text.UTF8Encoding]::new($false))
+
+        $updateTimerForm = New-LauncherForm `
+            -Root $interactionRoot `
+            -SettingsPath $interactionSettings `
+            -MaintenancePath $updateTimerStub `
+            -UpdateCheckTimeoutSeconds 2 `
+            -UpdateHandshakeTimeoutSeconds 2
+        $findUpdateControl = {
+            param($Root, $Name)
+            $stack = [System.Collections.Generic.Stack[object]]::new()
+            $stack.Push($Root)
+            while ($stack.Count -gt 0) {
+                $control = $stack.Pop()
+                if ($control -is [System.Windows.Forms.Control]) {
+                    if ([string]$control.Name -eq $Name) { return $control }
+                    foreach ($child in @($control.Controls)) { $stack.Push($child) }
+                }
+            }
+            return $null
+        }
+        $updateButton = & $findUpdateControl $updateTimerForm 'btnCheckUpdate'
+        $updateLabel = & $findUpdateControl $updateTimerForm 'lblUpdateStatus'
+        Assert-True ($null -ne $updateButton -and $null -ne $updateLabel) 'update timer test controls'
+
+        $updateTimerState = @{
+            Clicked = $false
+            Done = $false
+            Started = [datetime]::UtcNow
+        }
+        $updateTimerDriver = New-Object System.Windows.Forms.Timer
+        $updateTimerDriver.Interval = 100
+        $updateTimerDriver.add_Tick({
+                if (-not [bool]$updateTimerState.Clicked) {
+                    $updateTimerState.Clicked = $true
+                    $updateButton.PerformClick()
+                    return
+                }
+                if ([string]$updateLabel.Text -ne '正在检查更新…') {
+                    $updateTimerState.Done = $true
+                    $updateTimerDriver.Stop()
+                    $updateTimerForm.Close()
+                    return
+                }
+                if (([datetime]::UtcNow - [datetime]$updateTimerState.Started).TotalSeconds -gt 4) {
+                    $updateTimerDriver.Stop()
+                    $updateTimerForm.Close()
+                }
+            }.GetNewClosure())
+        $updateTimerForm.add_Shown({ $updateTimerDriver.Start() }.GetNewClosure())
+        [void]$updateTimerForm.ShowDialog()
+
+        Assert-True ([bool]$updateTimerState.Done) "real update-check timer never completed; label=$($updateLabel.Text)"
+        Assert-True ([bool]$updateButton.Enabled) 'check-update button must be restored after result'
+        Assert-True ([string]$updateLabel.Text -match '正式安装|无法在线更新') "source-tree feedback must be explicit: $($updateLabel.Text)"
+        Write-Check -Name '真实主页检查更新会完成轮询并恢复按钮' -Ok $true
+    }
+    catch {
+        Write-Check -Name '真实主页检查更新会完成轮询并恢复按钮' -Ok $false -Detail $_.Exception.Message
+    }
+    finally {
+        if ($null -ne $updateTimerDriver) { $updateTimerDriver.Stop(); $updateTimerDriver.Dispose() }
+        if ($null -ne $updateTimerForm) { $updateTimerForm.Dispose() }
+    }
+
+    # ---------- 24c. Real update-check terminal paths and handshake lifecycle ----------
+    Write-Host '--- 24c. Update-check terminal paths / handshake lifecycle ---'
+    $updateLifecycleArea = Join-Path $testRoot 'gui-update-lifecycle'
+    New-Item -ItemType Directory -Path $updateLifecycleArea -Force | Out-Null
+    $updateLifecycleStub = Join-Path $updateLifecycleArea 'Maintenance-Lifecycle-Stub.ps1'
+    $updateLifecycleStubSource = @'
+#Requires -Version 7.0
+param(
+    [string]$Action,
+    [string]$ProgramRoot,
+    [string]$SettingsPath,
+    [switch]$Json,
+    [int]$TimeoutSeconds,
+    [switch]$ConfirmUpdate,
+    [switch]$ShowProgress,
+    [switch]$RestartHome,
+    [string]$HandshakePath,
+    [string]$ExpectedReleaseId,
+    [string]$ExpectedTag,
+    [string]$ExpectedAssetId,
+    [string]$ExpectedDigest,
+    [int]$WaitForPid,
+    [string]$FixtureRoot
+)
+$mode = [string]$env:PROJECTSYSTEM_UI_TEST_MODE
+$pidMarker = Join-Path $PSScriptRoot ($mode + '.pid')
+$handshakeMarker = Join-Path $PSScriptRoot ($mode + '.handshake')
+
+if ($Action -eq 'Check') {
+    switch ($mode) {
+        'Malformed' { 'not-json'; exit 0 }
+        'Empty' { exit 0 }
+        'CheckHang' {
+            [IO.File]::WriteAllText($pidMarker, [string]$PID, [Text.UTF8Encoding]::new($false))
+            Start-Sleep -Seconds 30
+            exit 0
+        }
+    }
+    $status = if ($mode -eq 'UpToDate') { 'UpToDate' } else { 'UpdateAvailable' }
+    [pscustomobject][ordered]@{
+        ok = $true
+        status = $status
+        statusText = $status
+        installedVersion = '1.0.0'
+        latestVersion = if ($status -eq 'UpToDate') { '1.0.0' } else { '1.0.1' }
+        releaseId = 'fixture-release'
+        tag = 'v1.0.1'
+        assetId = 'fixture-asset'
+        digest = ('a' * 64)
+        htmlUrl = ''
+        userMessage = $status
+        technicalDetail = ''
+        rolledBack = $false
+        backupPath = ''
+    } | ConvertTo-Json -Compress
+    exit 0
+}
+
+if ($Action -eq 'Update') {
+    [IO.File]::WriteAllText($pidMarker, [string]$PID, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($handshakeMarker, [string]$HandshakePath, [Text.UTF8Encoding]::new($false))
+    switch ($mode) {
+        'HandshakeSuccess' {
+            [IO.File]::WriteAllText($HandshakePath, '{"ok":true,"phase":"eligible","detail":"fixture eligible"}', [Text.UTF8Encoding]::new($false))
+            Start-Sleep -Seconds 2
+            exit 0
+        }
+        'HandshakeFailure' {
+            [IO.File]::WriteAllText($HandshakePath, '{"ok":false,"phase":"refused","detail":"fixture refused"}', [Text.UTF8Encoding]::new($false))
+            Start-Sleep -Seconds 30
+            exit 1
+        }
+        'HandshakeExit' { exit 1 }
+        default {
+            Start-Sleep -Seconds 30
+            exit 0
+        }
+    }
+}
+exit 1
+'@
+    [IO.File]::WriteAllText($updateLifecycleStub, $updateLifecycleStubSource, [Text.UTF8Encoding]::new($false))
+
+    function Invoke-VerifyLauncherModalScenario {
+        param(
+            [Parameter(Mandatory)]$Form,
+            [Parameter(Mandatory)]$Button,
+            [Parameter(Mandatory)]$Label,
+            [Parameter(Mandatory)][scriptblock]$Completion,
+            [int]$TimeoutMilliseconds = 6000
+        )
+        $driverState = @{
+            Clicked = $false
+            Completed = $false
+            DriverClosed = $false
+            TimedOut = $false
+            Started = [datetime]::UtcNow
+        }
+        $driver = New-Object System.Windows.Forms.Timer
+        $driver.Interval = 100
+        $driver.add_Tick({
+                if (-not [bool]$driverState.Clicked) {
+                    $driverState.Clicked = $true
+                    $Button.PerformClick()
+                    return
+                }
+                if (& $Completion $Form $Button $Label) {
+                    $driverState.Completed = $true
+                    $driverState.DriverClosed = $true
+                    $driver.Stop()
+                    $Form.Close()
+                    return
+                }
+                if (([datetime]::UtcNow - [datetime]$driverState.Started).TotalMilliseconds -gt $TimeoutMilliseconds) {
+                    $driverState.TimedOut = $true
+                    $driverState.DriverClosed = $true
+                    $driver.Stop()
+                    $Form.Close()
+                }
+            }.GetNewClosure())
+        $Form.add_Shown({ $driver.Start() }.GetNewClosure())
+        try {
+            [void]$Form.ShowDialog()
+        }
+        finally {
+            $driver.Stop()
+            $driver.Dispose()
+        }
+        return [pscustomobject]$driverState
+    }
+
+    function Test-VerifyProcessAlive {
+        param([AllowNull()][string]$PidText)
+        if ([string]::IsNullOrWhiteSpace($PidText)) { return $false }
+        return $null -ne (Get-Process -Id ([int]$PidText) -ErrorAction SilentlyContinue)
+    }
+
+    $previousUiTestMode = [Environment]::GetEnvironmentVariable('PROJECTSYSTEM_UI_TEST_MODE', 'Process')
+    try {
+        $checkTerminalDetails = [System.Collections.Generic.List[string]]::new()
+        foreach ($checkCase in @(
+                @{ Mode = 'UpToDate'; Match = '最新版本' },
+                @{ Mode = 'Malformed'; Match = '检查更新失败' },
+                @{ Mode = 'Empty'; Match = '检查更新失败' },
+                @{ Mode = 'CheckHang'; Match = '检查更新超时' }
+            )) {
+            $env:PROJECTSYSTEM_UI_TEST_MODE = [string]$checkCase.Mode
+            $caseForm = New-LauncherForm `
+                -Root $interactionRoot `
+                -SettingsPath $interactionSettings `
+                -MaintenancePath $updateLifecycleStub `
+                -UpdateCheckTimeoutSeconds 1 `
+                -UpdateHandshakeTimeoutSeconds 1
+            try {
+                $caseButton = & $findUpdateControl $caseForm 'btnCheckUpdate'
+                $caseLabel = & $findUpdateControl $caseForm 'lblUpdateStatus'
+                $caseResult = Invoke-VerifyLauncherModalScenario `
+                    -Form $caseForm `
+                    -Button $caseButton `
+                    -Label $caseLabel `
+                    -Completion { param($f, $b, $l) $b.Enabled -and [string]$l.Text -ne '正在检查更新…' } `
+                    -TimeoutMilliseconds 5000
+                Assert-True ($caseResult.Completed -and -not $caseResult.TimedOut) "$($checkCase.Mode) must reach a UI terminal state"
+                Assert-True ($caseButton.Enabled -and [string]$caseLabel.Text -match [string]$checkCase.Match) "$($checkCase.Mode) terminal UI: $($caseLabel.Text)"
+                if ($checkCase.Mode -eq 'CheckHang') {
+                    $pidPath = Join-Path $updateLifecycleArea 'CheckHang.pid'
+                    $pidText = if (Test-Path -LiteralPath $pidPath) { Get-Content -LiteralPath $pidPath -Raw } else { '' }
+                    Assert-True (-not (Test-VerifyProcessAlive $pidText)) 'timed-out check process tree must be terminated'
+                }
+                $checkTerminalDetails.Add("$($checkCase.Mode)=$($caseLabel.Text)")
+            }
+            finally {
+                $caseForm.Dispose()
+            }
+        }
+        Write-Check -Name '真实主页最新版、坏 JSON、空 JSON 和检查超时均统一收尾' -Ok $true -Detail ($checkTerminalDetails -join '; ')
+    }
+    catch {
+        Write-Check -Name '真实主页最新版、坏 JSON、空 JSON 和检查超时均统一收尾' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $handshakeDetails = [System.Collections.Generic.List[string]]::new()
+        foreach ($handshakeCase in @(
+                @{ Mode = 'HandshakeSuccess'; Match = ''; AutoClose = $true },
+                @{ Mode = 'HandshakeFailure'; Match = '无法开始更新'; AutoClose = $false },
+                @{ Mode = 'HandshakeExit'; Match = '取得资格前已退出'; AutoClose = $false },
+                @{ Mode = 'HandshakeTimeout'; Match = '更新启动超时'; AutoClose = $false }
+            )) {
+            $env:PROJECTSYSTEM_UI_TEST_MODE = [string]$handshakeCase.Mode
+            $caseForm = New-LauncherForm `
+                -Root $interactionRoot `
+                -SettingsPath $interactionSettings `
+                -MaintenancePath $updateLifecycleStub `
+                -UpdateCheckTimeoutSeconds 2 `
+                -UpdateHandshakeTimeoutSeconds 1 `
+                -UpdateChoiceProvider { param($payload) 'Update' }
+            try {
+                $caseButton = & $findUpdateControl $caseForm 'btnCheckUpdate'
+                $caseLabel = & $findUpdateControl $caseForm 'lblUpdateStatus'
+                $caseResult = Invoke-VerifyLauncherModalScenario `
+                    -Form $caseForm `
+                    -Button $caseButton `
+                    -Label $caseLabel `
+                    -Completion { param($f, $b, $l) $b.Enabled -and [string]$l.Text -ne '正在检查更新…' -and [string]$l.Text -ne '发现新版本。' } `
+                    -TimeoutMilliseconds 6000
+                if ([bool]$handshakeCase.AutoClose) {
+                    Assert-True (-not $caseResult.TimedOut -and -not $caseResult.DriverClosed) 'successful handshake must close the home form itself'
+                }
+                else {
+                    Assert-True ($caseResult.Completed -and -not $caseResult.TimedOut) "$($handshakeCase.Mode) must keep the form responsive"
+                    Assert-True ($caseButton.Enabled -and [string]$caseLabel.Text -match [string]$handshakeCase.Match) "$($handshakeCase.Mode) terminal UI: $($caseLabel.Text)"
+                }
+                $handshakePathMarker = Join-Path $updateLifecycleArea ($handshakeCase.Mode + '.handshake')
+                $recordedHandshake = if (Test-Path -LiteralPath $handshakePathMarker) { (Get-Content -LiteralPath $handshakePathMarker -Raw).Trim() } else { '' }
+                Assert-True (-not [string]::IsNullOrWhiteSpace($recordedHandshake) -and -not (Test-Path -LiteralPath $recordedHandshake)) "$($handshakeCase.Mode) handshake file must be cleaned"
+                $pidPath = Join-Path $updateLifecycleArea ($handshakeCase.Mode + '.pid')
+                $pidText = if (Test-Path -LiteralPath $pidPath) { (Get-Content -LiteralPath $pidPath -Raw).Trim() } else { '' }
+                if ([bool]$handshakeCase.AutoClose) {
+                    if (Test-VerifyProcessAlive $pidText) {
+                        Wait-Process -Id ([int]$pidText) -Timeout 5 -ErrorAction SilentlyContinue
+                    }
+                }
+                else {
+                    Assert-True (-not (Test-VerifyProcessAlive $pidText)) "$($handshakeCase.Mode) pending updater must be terminated"
+                }
+                $handshakeDetails.Add("$($handshakeCase.Mode)=$($caseLabel.Text)")
+            }
+            finally {
+                $caseForm.Dispose()
+            }
+        }
+        Write-Check -Name '真实主页更新握手成功、拒绝、提前退出和超时均按终态清理' -Ok $true -Detail ($handshakeDetails -join '; ')
+    }
+    catch {
+        Write-Check -Name '真实主页更新握手成功、拒绝、提前退出和超时均按终态清理' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $env:PROJECTSYSTEM_UI_TEST_MODE = 'ManualClose'
+        $manualForm = New-LauncherForm `
+            -Root $interactionRoot `
+            -SettingsPath $interactionSettings `
+            -MaintenancePath $updateLifecycleStub `
+            -UpdateCheckTimeoutSeconds 2 `
+            -UpdateHandshakeTimeoutSeconds 5 `
+            -UpdateChoiceProvider { param($payload) 'Update' }
+        try {
+            $manualButton = & $findUpdateControl $manualForm 'btnCheckUpdate'
+            $manualLabel = & $findUpdateControl $manualForm 'lblUpdateStatus'
+            $manualPidPath = Join-Path $updateLifecycleArea 'ManualClose.pid'
+            $manualResult = Invoke-VerifyLauncherModalScenario `
+                -Form $manualForm `
+                -Button $manualButton `
+                -Label $manualLabel `
+                -Completion { param($f, $b, $l) Test-Path -LiteralPath $manualPidPath } `
+                -TimeoutMilliseconds 5000
+            Assert-True ($manualResult.Completed -and -not $manualResult.TimedOut) 'manual close test must reach a pending updater'
+            $manualPid = if (Test-Path -LiteralPath $manualPidPath) { (Get-Content -LiteralPath $manualPidPath -Raw).Trim() } else { '' }
+            Assert-True (-not (Test-VerifyProcessAlive $manualPid)) 'closing home before handshake must terminate the pending updater'
+            $manualHandshakeMarker = Join-Path $updateLifecycleArea 'ManualClose.handshake'
+            $manualHandshake = if (Test-Path -LiteralPath $manualHandshakeMarker) { (Get-Content -LiteralPath $manualHandshakeMarker -Raw).Trim() } else { '' }
+            Assert-True (-not [string]::IsNullOrWhiteSpace($manualHandshake) -and -not (Test-Path -LiteralPath $manualHandshake)) 'manual close must remove the pending handshake file'
+            Write-Check -Name '握手完成前手动关闭主页不会留下可继续更新的孤儿进程' -Ok $true
+        }
+        finally {
+            $manualForm.Dispose()
+        }
+    }
+    catch {
+        Write-Check -Name '握手完成前手动关闭主页不会留下可继续更新的孤儿进程' -Ok $false -Detail $_.Exception.Message
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('PROJECTSYSTEM_UI_TEST_MODE', $previousUiTestMode, 'Process')
+    }
+
+    # ---------- 25. Formal release identity, bootstrap, update safety, UI ----------
+    Write-Host '--- 25. Formal distribution / update ---'
+    $sourceRoot = Split-Path -Parent $modulePath
+    $distLoader = Join-Path $sourceRoot 'src\Distribution\Loader.ps1'
+    . $distLoader
+
+    function Get-VerifyAllRelatives([string]$Root) {
+        $names = [System.Collections.Generic.List[string]]::new()
+        if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return @() }
+        $rootFull = [IO.Path]::GetFullPath($Root)
+        foreach ($item in @(Get-ChildItem -LiteralPath $rootFull -Recurse -Force -ErrorAction SilentlyContinue)) {
+            $rel = $item.FullName.Substring($rootFull.Length).TrimStart('\', '/')
+            if (-not [string]::IsNullOrWhiteSpace($rel)) { $names.Add($rel) }
+        }
+        return @($names.ToArray() | Sort-Object)
+    }
+
+    function Get-VerifyTreeHashMap([string]$Root) {
+        $map = [ordered]@{}
+        if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return $map }
+        $stack = [System.Collections.Generic.Stack[string]]::new()
+        $stack.Push([IO.Path]::GetFullPath($Root))
+        $rootFull = $stack.Peek()
+        while ($stack.Count -gt 0) {
+            $dir = $stack.Pop()
+            foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($dir))) {
+                $attr = [IO.File]::GetAttributes($entry)
+                if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if (($attr -band [IO.FileAttributes]::Directory) -ne 0) {
+                    $stack.Push($entry)
+                }
+                else {
+                    $rel = $entry.Substring($rootFull.Length).TrimStart('\', '/').Replace('/', '\')
+                    $map[$rel] = (Get-FileHash -LiteralPath $entry -Algorithm SHA256).Hash
+                }
+            }
+        }
+        return $map
+    }
+
+    function New-VerifyReleaseFixture {
+        param(
+            [Parameter(Mandatory)][string]$FixtureRoot,
+            [Parameter(Mandatory)][string]$ZipPath,
+            [Parameter(Mandatory)][string]$Version,
+            [int]$ReleaseId = 9001,
+            [int]$AssetId = 9002,
+            [string]$DigestOverride = ''
+        )
+        New-Item -ItemType Directory -Path (Join-Path $FixtureRoot 'assets') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $FixtureRoot 'releases') -Force | Out-Null
+        $name = 'ProjectSystem-v{0}.zip' -f $Version
+        Copy-Item -LiteralPath $ZipPath -Destination (Join-Path $FixtureRoot "assets\$name") -Force
+        $sha = if ([string]::IsNullOrWhiteSpace($DigestOverride)) {
+            (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        else {
+            $DigestOverride.ToLowerInvariant()
+        }
+        $rel = [ordered]@{
+            id          = $ReleaseId
+            tag_name    = ('v' + $Version)
+            draft       = $false
+            prerelease  = $false
+            immutable   = $true
+            html_url    = "https://github.com/issacsmit/ProjectSystem/releases/tag/v$Version"
+            assets      = @([ordered]@{
+                    id                    = $AssetId
+                    name                  = $name
+                    browser_download_url  = 'fixture'
+                    digest                = "sha256:$sha"
+                })
+        }
+        $json = $rel | ConvertTo-Json -Depth 6
+        Set-Content -LiteralPath (Join-Path $FixtureRoot 'latest.json') -Value $json -Encoding utf8
+        Set-Content -LiteralPath (Join-Path $FixtureRoot "releases\$ReleaseId.json") -Value $json -Encoding utf8
+        return [pscustomobject]@{ Digest = "sha256:$sha"; ReleaseId = [string]$ReleaseId; AssetId = [string]$AssetId; Tag = ('v' + $Version) }
+    }
+
+    $relArea = Join-Path $testRoot 'release-formal'
+    New-Item -ItemType Directory -Path $relArea -Force | Out-Null
+    $env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT = Join-Path $relArea 'persistent-backups'
+    New-Item -ItemType Directory -Path $env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT -Force | Out-Null
+    $art100 = Join-Path $relArea 'art-1.0.0'
+    $art101 = Join-Path $relArea 'art-1.0.1'
+    New-Item -ItemType Directory -Path $art100, $art101 -Force | Out-Null
+    $buildScript = Join-Path $sourceRoot 'Build-ProjectSystemRelease.ps1'
+
+    try {
+        $invalidOut = & pwsh -NoProfile -File $buildScript -Version '1.0.0-beta' -SourceRoot $sourceRoot -OutputDirectory $art100 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'invalid SemVer must fail the build entry'
+        Assert-True ($invalidOut -match 'strict stable SemVer|不是严格稳定') 'invalid SemVer must be rejected by the real build script'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $art100 'ProjectSystem-v1.0.0-beta.zip'))) 'invalid SemVer must not emit a zip'
+        $build100 = & pwsh -NoProfile -File $buildScript -Version '1.0.0' -SourceRoot $sourceRoot -OutputDirectory $art100
+        Assert-True ($LASTEXITCODE -eq 0) '1.0.0 build must succeed'
+        $zip100 = Join-Path $art100 'ProjectSystem-v1.0.0.zip'
+        $sha100 = Join-Path $art100 'ProjectSystem-v1.0.0.zip.sha256'
+        Assert-True ((Test-Path -LiteralPath $zip100) -and (Test-Path -LiteralPath $sha100)) 'build must emit zip and sha256 sidecar'
+        $payload100 = Join-Path $relArea 'payload-1.0.0'
+        New-Item -ItemType Directory -Path $payload100 -Force | Out-Null
+        $null = Expand-ProjectSystemReleasePackage -ZipPath $zip100 -DestinationRoot $payload100 -ExpectedSha256 ((Get-Content -LiteralPath $sha100 -TotalCount 1).Split(' ', 2)[0]) -ExpectedVersion '1.0.0' -ExpectedTag 'v1.0.0'
+        $man = Get-Content -LiteralPath (Join-Path $payload100 'ProjectSystem.release.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-True ([int]$man.manifestSchemaVersion -eq 1) 'manifestSchemaVersion=1'
+        Assert-True ([string]$man.productId -eq 'issacsmit.ProjectSystem') 'productId'
+        Assert-True ([string]$man.programVersion -eq '1.0.0') 'programVersion'
+        Assert-True ([int]$man.updateProtocolVersion -eq 1) 'updateProtocolVersion=1'
+        Assert-True ([string]$man.minimumDirectUpgradeVersion -eq '1.0.0') 'minimumDirectUpgradeVersion'
+        Assert-True ([int]$man.localStateSchemaVersion -eq 1) 'localStateSchemaVersion=1'
+        Assert-True ([int]$man.projectIdentitySchemaVersion -eq 1) 'projectIdentitySchemaVersion=1'
+        Assert-True ([string]$man.channel -eq 'stable') 'channel=stable'
+        Write-Check -Name 'formal 1.0.0 build emits zip, sha256, and required manifest fields' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'formal 1.0.0 build emits zip, sha256, and required manifest fields' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $kinds = [ordered]@{}
+        $missing = Join-Path $relArea 'reject-missing'
+        Copy-Item -LiteralPath $payload100 -Destination $missing -Recurse -Force
+        Remove-Item -LiteralPath (Join-Path $missing 'LICENSE') -Force
+        $kinds['MissingFile'] = (Get-ProjectSystemReleaseVerification -Root $missing).Kind
+        $extra = Join-Path $relArea 'reject-extra'
+        Copy-Item -LiteralPath $payload100 -Destination $extra -Recurse -Force
+        Set-Content -LiteralPath (Join-Path $extra 'extra.bin') -Value 'x' -Encoding utf8
+        $kinds['ExtraFile'] = (Get-ProjectSystemReleaseVerification -Root $extra).Kind
+        $hashBad = Join-Path $relArea 'reject-hash'
+        Copy-Item -LiteralPath $payload100 -Destination $hashBad -Recurse -Force
+        Set-Content -LiteralPath (Join-Path $hashBad 'LICENSE') -Value 'tampered' -Encoding utf8
+        $kinds['HashMismatch'] = (Get-ProjectSystemReleaseVerification -Root $hashBad).Kind
+        $kinds['VersionMismatch'] = (Get-ProjectSystemReleaseVerification -Root $payload100 -ExpectedVersion '9.9.9').Kind
+        $trav = Join-Path $relArea 'reject-travel'
+        Copy-Item -LiteralPath $payload100 -Destination $trav -Recurse -Force
+        $travRaw = Get-Content -LiteralPath (Join-Path $trav 'ProjectSystem.release.json') -Raw -Encoding UTF8
+        $travRaw = $travRaw -replace '"LICENSE":\s*"[0-9A-Fa-f]+"', '"LICENSE": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "..\\escape.txt": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"'
+        Set-Content -LiteralPath (Join-Path $trav 'ProjectSystem.release.json') -Value $travRaw -Encoding utf8
+        $kinds['PathTraversal'] = (Get-ProjectSystemReleaseVerification -Root $trav).Kind
+        $case = Join-Path $relArea 'reject-case'
+        Copy-Item -LiteralPath $payload100 -Destination $case -Recurse -Force
+        $caseRaw = Get-Content -LiteralPath (Join-Path $case 'ProjectSystem.release.json') -Raw -Encoding UTF8
+        $caseRaw = $caseRaw -replace '"LICENSE":\s*"[0-9A-Fa-f]+"', '"LICENSE": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "license": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"'
+        Set-Content -LiteralPath (Join-Path $case 'ProjectSystem.release.json') -Value $caseRaw -Encoding utf8
+        $kinds['CaseDuplicate'] = (Get-ProjectSystemReleaseVerification -Root $case).Kind
+        $rp = Join-Path $relArea 'reject-reparse'
+        Copy-Item -LiteralPath $payload100 -Destination $rp -Recurse -Force
+        $junc = Join-Path $rp 'src\junc-extra'
+        $juncTarget = Join-Path $rp 'src\Distribution'
+        cmd /c mklink /J "$junc" "$juncTarget" | Out-Null
+        $kinds['Reparse'] = (Get-ProjectSystemReleaseVerification -Root $rp).Kind
+        foreach ($want in @('MissingFile', 'ExtraFile', 'HashMismatch', 'VersionMismatch', 'PathTraversal', 'CaseDuplicate', 'Reparse')) {
+            Assert-True ($kinds[$want] -eq $want) "payload verify must refuse $want (was $($kinds[$want]))"
+        }
+        Write-Check -Name 'payload verify refuses missing extra travel reparse case-dupe hash and version mismatch' -Ok $true -Detail (($kinds.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; ')
+    }
+    catch {
+        Write-Check -Name 'payload verify refuses missing extra travel reparse case-dupe hash and version mismatch' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $fix100 = Join-Path $relArea 'fixture-1.0.0'
+        $null = New-VerifyReleaseFixture -FixtureRoot $fix100 -ZipPath $zip100 -Version '1.0.0' -ReleaseId 1100 -AssetId 2100
+        $ghostProgram = Join-Path $relArea 'must-not-create-program'
+        $bootScript = Join-Path $sourceRoot 'Bootstrap-ProjectSystem.ps1'
+        $bootOut = & pwsh -NoProfile -File $bootScript -Mode Install -FixtureRoot $fix100 -ProgramRoot $ghostProgram -StopAfterAcquire -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "bootstrap acquire exit 0: $bootOut"
+        Assert-True ($bootOut -match 'BOOTSTRAP_PHASE=Verified') 'bootstrap must verify the release'
+        Assert-True ($bootOut -match 'BOOTSTRAP_PROGRAMROOT_WRITTEN=0') 'bootstrap acquire must not write ProgramRoot'
+        Assert-True (-not (Test-Path -LiteralPath $ghostProgram)) 'bootstrap acquire must leave ProgramRoot absent'
+        Assert-True ($bootOut -match 'BOOTSTRAP_TEMP=') 'bootstrap must use an owned TEMP'
+        Write-Check -Name 'bootstrap Install Acquire+Verify uses owned TEMP and does not write ProgramRoot' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'bootstrap Install Acquire+Verify uses owned TEMP and does not write ProgramRoot' -Ok $false -Detail $_.Exception.Message
+    }
+
+    $instArea = Join-Path $relArea 'install-cases'
+    $instProjects = Join-Path $instArea 'projects'
+    $instDesktop = Join-Path $instArea 'desktop'
+    $instLocal = Join-Path $instArea 'local'
+    $instProgram = Join-Path $instArea 'program'
+    New-Item -ItemType Directory -Path $instProjects, $instDesktop, $instLocal -Force | Out-Null
+    foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+        New-Item -ItemType Directory -Path (Join-Path $instProjects $coreName) -Force | Out-Null
+    }
+    Set-Content -LiteralPath (Join-Path $instProjects '00-Inbox\keep-me.txt') -Value 'inbox-bytes' -Encoding utf8
+    $projectsBefore = Get-VerifyTreeHashMap $instProjects
+
+    try {
+        $installerFromPayload = Join-Path $payload100 'Install-ProjectSystem.ps1'
+        $first = & pwsh -NoProfile -File $installerFromPayload -PayloadRoot $payload100 -ProgramRoot $instProgram -ProjectsRoot $instProjects -DesktopPath $instDesktop -LocalStateRoot $instLocal -Confirmed 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "first publish exit 0: $first"
+        Assert-True (Test-Path -LiteralPath (Join-Path $instProgram 'ProjectSystem.release.json')) 'first publish writes verified program'
+        $id1 = Get-ProjectSystemInstallIdentity -ProgramRoot $instProgram
+        Assert-True ($id1.Kind -eq 'Verified' -and $id1.Version -eq '1.0.0') 'first publish is a verified 1.0.0'
+        $repair = & pwsh -NoProfile -File $installerFromPayload -PayloadRoot $payload100 -ProgramRoot $instProgram -ProjectsRoot $instProjects -DesktopPath $instDesktop -LocalStateRoot $instLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "same-version repair exit 0: $repair"
+        Assert-True ($repair -match '已验证同版本|仅补齐') 'same version only repairs settings/shortcuts'
+        Write-Check -Name 'installer first-publishes missing target and same-version only repairs settings' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'installer first-publishes missing target and same-version only repairs settings' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $build101 = & pwsh -NoProfile -File $buildScript -Version '1.0.1' -SourceRoot $sourceRoot -OutputDirectory $art101
+        Assert-True ($LASTEXITCODE -eq 0) '1.0.1 build must succeed'
+        $zip101 = Join-Path $art101 'ProjectSystem-v1.0.1.zip'
+        $payload101 = Join-Path $relArea 'payload-1.0.1'
+        New-Item -ItemType Directory -Path $payload101 -Force | Out-Null
+        $null = Expand-ProjectSystemReleasePackage -ZipPath $zip101 -DestinationRoot $payload101 -ExpectedVersion '1.0.1' -ExpectedTag 'v1.0.1'
+        $diffOut = & pwsh -NoProfile -File (Join-Path $payload101 'Install-ProjectSystem.ps1') -PayloadRoot $payload101 -ProgramRoot $instProgram -ProjectsRoot $instProjects -DesktopPath $instDesktop -LocalStateRoot $instLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'different verified version must refuse overwrite'
+        Assert-True ($diffOut -match '不同版本|检查更新|更新流程') 'different version must prompt update'
+        $still = Get-ProjectSystemInstallIdentity -ProgramRoot $instProgram
+        Assert-True ($still.Version -eq '1.0.0') 'different-version prompt must not overwrite program'
+        $foreign = Join-Path $instArea 'foreign-program'
+        New-Item -ItemType Directory -Path $foreign -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $foreign 'notes.txt') -Value 'not-ours' -Encoding utf8
+        $foreignOut = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $foreign -ProjectsRoot $instProjects -DesktopPath $instDesktop -LocalStateRoot $instLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'unprovable ownership must fail closed'
+        Assert-True ($foreignOut -match '无法证明|拒绝覆盖') 'unprovable ownership message'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $foreign 'notes.txt') -Raw) -match 'not-ours') 'fail-closed must not clobber user files'
+        Write-Check -Name 'installer prompts on different version and fail-closes unprovable ownership' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'installer prompts on different version and fail-closes unprovable ownership' -Ok $false -Detail $_.Exception.Message
+    }
+
+    $maint = Join-Path $sourceRoot 'ProjectSystem-Maintenance.ps1'
+    try {
+        $checkLatest = & pwsh -NoProfile -File $maint -Action Check -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $fix100 -Json -TimeoutSeconds 30 2>&1 | Out-String
+        Assert-True ($checkLatest -match '"status":"UpToDate"' -and $checkLatest -match '最新版') 'check latest'
+        $fix101 = Join-Path $relArea 'fixture-1.0.1'
+        $meta101 = New-VerifyReleaseFixture -FixtureRoot $fix101 -ZipPath $zip101 -Version '1.0.1' -ReleaseId 1101 -AssetId 2101
+        $checkAvail = & pwsh -NoProfile -File $maint -Action Check -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $fix101 -Json -TimeoutSeconds 30 2>&1 | Out-String
+        Assert-True ($checkAvail -match '"status":"UpdateAvailable"' -and $checkAvail -match '可更新') 'check available'
+        $netFix = Join-Path $relArea 'fixture-net'
+        New-Item -ItemType Directory -Path $netFix -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $netFix 'error.json') -Value '{"kind":"network"}' -Encoding utf8
+        $checkNet = & pwsh -NoProfile -File $maint -Action Check -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $netFix -Json 2>&1 | Out-String
+        Assert-True ($checkNet -match '"status":"NetworkFailure"' -and $checkNet -match '网络失败') 'check network'
+        $rateFix = Join-Path $relArea 'fixture-rate'
+        New-Item -ItemType Directory -Path $rateFix -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $rateFix 'error.json') -Value '{"kind":"ratelimit"}' -Encoding utf8
+        $checkRate = & pwsh -NoProfile -File $maint -Action Check -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $rateFix -Json 2>&1 | Out-String
+        Assert-True ($checkRate -match '"status":"RateLimited"' -and $checkRate -match '限流') 'check rate limit'
+        $tamperProg = Join-Path $relArea 'tampered-program'
+        Copy-Item -LiteralPath $instProgram -Destination $tamperProg -Recurse -Force
+        Add-Content -LiteralPath (Join-Path $tamperProg 'LICENSE') -Value "`nTAMPER" -Encoding utf8
+        $checkTamper = & pwsh -NoProfile -File $maint -Action Check -ProgramRoot $tamperProg -LocalStateRoot $instLocal -FixtureRoot $fix101 -Json 2>&1 | Out-String
+        Assert-True ($checkTamper -match '"status":"InstallUnverifiable"' -and $checkTamper -match '安装不可验证') 'check tamper'
+        $downFix = Join-Path $relArea 'fixture-downgrade'
+        $null = New-VerifyReleaseFixture -FixtureRoot $downFix -ZipPath $zip100 -Version '1.0.0' -ReleaseId 1199 -AssetId 2199
+        $fresh101 = Join-Path $relArea 'program-1.0.1-for-down'
+        $null = Expand-ProjectSystemReleasePackage -ZipPath $zip101 -DestinationRoot $fresh101 -ExpectedVersion '1.0.1'
+        $checkDown = & pwsh -NoProfile -File $maint -Action Check -ProgramRoot $fresh101 -LocalStateRoot $instLocal -FixtureRoot $downFix -Json 2>&1 | Out-String
+        Assert-True ($checkDown -match '"status":"Incompatible"' -and $checkDown -match '不兼容') 'check downgrade incompatible'
+        Write-Check -Name 'maintenance Check distinguishes latest updateable network ratelimit unverifiable incompatible' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'maintenance Check distinguishes latest updateable network ratelimit unverifiable incompatible' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $mismatchFix = Join-Path $relArea 'fixture-mismatch'
+        $goodMeta = New-VerifyReleaseFixture -FixtureRoot $mismatchFix -ZipPath $zip101 -Version '1.0.1' -ReleaseId 1300 -AssetId 2300
+        $reread = Get-Content -LiteralPath (Join-Path $mismatchFix 'latest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $reread.assets[0].digest = 'sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+        ($reread | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath (Join-Path $mismatchFix 'releases\1300.json') -Encoding utf8
+        $mismatchOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $mismatchFix -ConfirmUpdate -ExpectedReleaseId $goodMeta.ReleaseId -ExpectedTag $goodMeta.Tag -ExpectedAssetId $goodMeta.AssetId -ExpectedDigest $goodMeta.Digest -Json 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'digest mismatch after re-read must refuse'
+        Assert-True ($mismatchOut -match '下载前已变化|mismatch on re-read') 'mismatch message'
+        $afterMismatch = Get-ProjectSystemInstallIdentity -ProgramRoot $instProgram
+        Assert-True ($afterMismatch.Version -eq '1.0.0') 'mismatch must not change installed version'
+        Write-Check -Name 'update re-read digest mismatch refuses before replacing the install' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'update re-read digest mismatch refuses before replacing the install' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $preProgram = Get-VerifyTreeHashMap $instProgram
+        $preLocal = Get-VerifyTreeHashMap $instLocal
+        $preProjects = Get-VerifyTreeHashMap $instProjects
+        $env:PROJECTSYSTEM_TEST_FAIL_PHASE = 'selftest'
+        $failOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $fix101 -ConfirmUpdate -Json 2>&1 | Out-String
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_PHASE -ErrorAction SilentlyContinue
+        Assert-True ($LASTEXITCODE -ne 0) 'injected SelfTest failure must fail the update'
+        Assert-True ($failOut -match '成对回滚|rolledBack":true') 'failure must report paired rollback'
+        $postProgram = Get-VerifyTreeHashMap $instProgram
+        $postLocal = Get-VerifyTreeHashMap $instLocal
+        $postProjects = Get-VerifyTreeHashMap $instProjects
+        Assert-True ((@($preProgram.Keys | Sort-Object) -join '|') -eq (@($postProgram.Keys | Sort-Object) -join '|')) 'program keys restored'
+        foreach ($k in @($preProgram.Keys)) { Assert-True ($preProgram[$k] -eq $postProgram[$k]) "program hash $k" }
+        foreach ($k in @($preLocal.Keys)) { Assert-True ($preLocal[$k] -eq $postLocal[$k]) "local hash $k" }
+        foreach ($k in @($preProjects.Keys)) { Assert-True ($preProjects[$k] -eq $postProjects[$k]) "projects hash $k" }
+        $env:PROJECTSYSTEM_TEST_FAIL_PHASE = 'migrate'
+        $migOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $fix101 -ConfirmUpdate -Json 2>&1 | Out-String
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_PHASE -ErrorAction SilentlyContinue
+        Assert-True ($migOut -match 'Injected migration failure' -and $migOut -match 'rolledBack":true') 'migration failure rolls back'
+        $afterMig = Get-VerifyTreeHashMap $instProgram
+        foreach ($k in @($preProgram.Keys)) { Assert-True ($preProgram[$k] -eq $afterMig[$k]) "program hash after migrate-fail $k" }
+        Write-Check -Name 'migration and SelfTest failures restore program and local state as a pair' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'migration and SelfTest failures restore program and local state as a pair' -Ok $false -Detail $_.Exception.Message
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_PHASE -ErrorAction SilentlyContinue
+    }
+
+    try {
+        $heldMutex = [System.Threading.Mutex]::new($false, (Get-ProjectSystemUpdateMutexName))
+        Assert-True ($heldMutex.WaitOne(0)) 'verifier must own the update mutex for the concurrency probe'
+        try {
+            $mutexOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $fix101 -ConfirmUpdate -Json *>&1 | Out-String
+            $mutexCode = $LASTEXITCODE
+        }
+        finally {
+            $heldMutex.ReleaseMutex()
+            $heldMutex.Dispose()
+        }
+        Assert-True ($mutexCode -eq 2 -or $mutexOut -match '已有更新|mutex busy') "concurrent update must hit the named mutex: $mutexOut"
+        $stillAfterMutex = Get-ProjectSystemInstallIdentity -ProgramRoot $instProgram
+        Assert-True ($stillAfterMutex.Version -eq '1.0.0') 'mutex refusal must not publish a new version'
+        Write-Check -Name 'concurrent update is refused by the named mutex' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'concurrent update is refused by the named mutex' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $tamperUpdate = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $tamperProg -LocalStateRoot $instLocal -FixtureRoot $fix101 -ConfirmUpdate -Json 2>&1 | Out-String
+        Assert-True ($tamperUpdate -match 'InstallUnverifiable|无法验证') 'tampered install refuses update'
+        $preProjects2 = Get-VerifyTreeHashMap $instProjects
+        $okUpd = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $instProgram -LocalStateRoot $instLocal -FixtureRoot $fix101 -ConfirmUpdate -Json 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "successful update exit 0: $okUpd"
+        $after = Get-ProjectSystemInstallIdentity -ProgramRoot $instProgram
+        Assert-True ($after.Version -eq '1.0.1' -and $after.Kind -eq 'Verified') 'successful update lands verified 1.0.1'
+        $postProjects2 = Get-VerifyTreeHashMap $instProjects
+        Assert-True ((@($preProjects2.Keys | Sort-Object) -join '|') -eq (@($postProjects2.Keys | Sort-Object) -join '|')) 'ProjectsRoot keys unchanged'
+        foreach ($k in @($preProjects2.Keys)) {
+            Assert-True ($preProjects2[$k] -eq $postProjects2[$k]) "ProjectsRoot hash changed: $k"
+        }
+        Write-Check -Name 'successful 1.x update publishes 1.0.1 while ProjectsRoot hashes stay identical' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'successful 1.x update publishes 1.0.1 while ProjectsRoot hashes stay identical' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $launcherSource = Get-Content -LiteralPath $launcherPath -Raw -Encoding UTF8
+        Assert-True ($launcherSource -match '检查更新') 'header must contain 检查更新'
+        Assert-True ($launcherSource -match 'System\.Windows\.Forms\.Timer') 'check must poll with a WinForms Timer'
+        Assert-True ($launcherSource -match '-NoProfile') 'check process must use -NoProfile'
+        Assert-True ($launcherSource -notmatch 'DoEvents') 'check path must not use DoEvents'
+        Assert-True ($launcherSource -notmatch 'Runspace') 'check path must not use a background Runspace'
+        Assert-True ($launcherSource -match '稍后' -and $launcherSource -match '查看发布说明' -and $launcherSource -match '下载并更新') 'choice strings'
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($launcherSource, [ref]$tokens, [ref]$errors)
+        Assert-True ($errors.Count -eq 0) 'launcher still parses'
+        foreach ($fnName in @('Get-LauncherUpdateAvailableChoices', 'Convert-LauncherUpdateCheckStatusToUi', 'New-LauncherUpdateAvailablePrompt')) {
+            $fnAst = $ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $fnName }, $true)
+            Assert-True ($null -ne $fnAst) "launcher must define $fnName"
+            Invoke-Expression $fnAst.Extent.Text
+        }
+        $choices = @(Get-LauncherUpdateAvailableChoices)
+        Assert-True (($choices -join '|') -eq '稍后|查看发布说明|下载并更新') 'choice mapping'
+        $ui = Convert-LauncherUpdateCheckStatusToUi -Status 'UpdateAvailable'
+        Assert-True ([bool]$ui.ShowChoices) 'update-available shows choices'
+        $self = & pwsh -NoProfile -File $launcherPath -SelfTest -ProgramRoot $sourceRoot -SettingsPath (Join-Path $instLocal 'settings.json') 2>&1 | Out-String
+        Assert-True ($self -match 'GUI_LOAD_OK=1') "SelfTest still loads after update UI: $self"
+        $readme = Get-Content -LiteralPath (Join-Path $sourceRoot 'README.md') -Raw -Encoding UTF8
+        foreach ($needle in @('PowerShell 7', 'Windows 11', 'NTFS', 'LOCALAPPDATA', 'settings.json', '归档不是备份', '删除', '自动导入', '根迁移', '遥测', '收件箱', '撤销', '自动更新', 'pwsh -NoProfile -File', 'TEMP', '可观察', '签名')) {
+            Assert-True ($readme.Contains($needle) -or $readme -match [regex]::Escape($needle)) "README needle $needle"
+        }
+        Write-Check -Name 'home 检查更新 uses Process+Timer mapping and README one-liner remains' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'home 检查更新 uses Process+Timer mapping and README one-liner remains' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $defaultRoot = Get-ProjectSystemDefaultProgramRoot
+        $expect = [IO.Path]::GetFullPath((Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'ProjectSystem'))
+        Assert-True ($defaultRoot.Equals($expect, [StringComparison]::OrdinalIgnoreCase)) "default ProgramRoot is $expect"
+        Assert-True ((Get-Content -LiteralPath (Join-Path $sourceRoot 'Install-ProjectSystem.ps1') -Raw) -match 'Get-ProjectSystemDefaultProgramRoot') 'installer uses fixed default ProgramRoot'
+        Write-Check -Name 'default ProgramRoot is LOCALAPPDATA Programs ProjectSystem' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'default ProgramRoot is LOCALAPPDATA Programs ProjectSystem' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        Assert-True (-not (Test-ProjectSystemStrictStableSemVer -Version 'v1.0.0')) 'v-prefix is not strict stable'
+        Assert-True (-not (Test-ProjectSystemStrictStableSemVer -Version '01.0.0')) 'leading zero is not strict stable'
+        Assert-True ((Convert-ProjectSystemReleaseTagToVersion -Tag 'v1.2.3') -eq '1.2.3') 'tag maps to version'
+        Write-Check -Name 'strict SemVer rejects v-prefix and leading zeros' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'strict SemVer rejects v-prefix and leading zeros' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        foreach ($pair in @(
+                @{ S = 'UpToDate'; T = '最新版' },
+                @{ S = 'UpdateAvailable'; T = '可更新' },
+                @{ S = 'NetworkFailure'; T = '网络失败' },
+                @{ S = 'RateLimited'; T = '限流' },
+                @{ S = 'InstallUnverifiable'; T = '安装不可验证' },
+                @{ S = 'Incompatible'; T = '不兼容' }
+            )) {
+            Assert-True ((Get-ProjectSystemCheckStatusText -Status $pair.S) -eq $pair.T) "status text $($pair.S)"
+        }
+        Write-Check -Name 'Check JSON statusText contract uses the six Chinese labels' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'Check JSON statusText contract uses the six Chinese labels' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $localDefault = Get-ProjectSystemDefaultLocalStateRoot
+        $wantLocal = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'ProjectSystem'))
+        Assert-True ($localDefault.Equals($wantLocal, [StringComparison]::OrdinalIgnoreCase)) 'default LocalStateRoot'
+        Write-Check -Name 'default LocalStateRoot remains LOCALAPPDATA ProjectSystem' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'default LocalStateRoot remains LOCALAPPDATA ProjectSystem' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $bootUpd = & pwsh -NoProfile -File (Join-Path $sourceRoot 'Bootstrap-ProjectSystem.ps1') -Mode Update -FixtureRoot $fix101 -ProgramRoot (Join-Path $relArea 'no-write-on-update-acquire') -StopAfterAcquire -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "bootstrap update acquire: $bootUpd"
+        Assert-True ($bootUpd -match 'BOOTSTRAP_PROGRAMROOT_WRITTEN=0') 'update acquire does not write ProgramRoot'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $relArea 'no-write-on-update-acquire'))) 'update acquire leaves ProgramRoot absent'
+        Write-Check -Name 'bootstrap Update Acquire+Verify also refuses to write ProgramRoot' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'bootstrap Update Acquire+Verify also refuses to write ProgramRoot' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $maintSrc = Get-Content -LiteralPath $maint -Raw -Encoding UTF8
+        Assert-True ($maintSrc -match 'Wait-MaintainLauncherPid') 'maintenance waits for launcher PID'
+        Assert-True ($maintSrc -match 'Get-ProjectSystemUpdateMutexName') 'maintenance uses the named mutex'
+        Assert-True ($maintSrc -match 'Restore-ProjectSystemPairedBackup') 'maintenance pairs rollback'
+        Assert-True ($maintSrc -match 'ProjectsRoot') 'maintenance must isolate BackupRoot from ProjectsRoot'
+        Assert-True ($maintSrc -notmatch 'Copy-Item[^\n]*ProjectsRoot|Remove-Item[^\n]*ProjectsRoot|Clear-ProjectSystemDirectoryContents[^\n]*Project') 'maintenance must not write or delete ProjectsRoot'
+        Write-Check -Name 'maintenance waits for launcher PID and never names ProjectsRoot as a write target' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'maintenance waits for launcher PID and never names ProjectsRoot as a write target' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $prompt = New-LauncherUpdateAvailablePrompt -Body 'fixture'
+        try {
+            $findBtn = {
+                param($Root, $Name)
+                $stack = [System.Collections.Generic.Stack[object]]::new()
+                $stack.Push($Root)
+                while ($stack.Count -gt 0) {
+                    $c = $stack.Pop()
+                    if ($c -is [System.Windows.Forms.Control]) {
+                        if ([string]$c.Name -eq $Name) { return $c }
+                        foreach ($child in @($c.Controls)) { $stack.Push($child) }
+                    }
+                }
+                return $null
+            }
+            $later = & $findBtn $prompt 'btnUpdateLater'
+            $notes = & $findBtn $prompt 'btnUpdateNotes'
+            $now = & $findBtn $prompt 'btnUpdateNow'
+            Assert-True ($later.Text -eq '稍后') 'later button'
+            Assert-True ($notes.Text -eq '查看发布说明') 'notes button'
+            Assert-True ($now.Text -eq '下载并更新') 'update button'
+        }
+        finally {
+            $prompt.Dispose()
+        }
+        Write-Check -Name 'update prompt buttons are 稍后 / 查看发布说明 / 下载并更新' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'update prompt buttons are 稍后 / 查看发布说明 / 下载并更新' -Ok $false -Detail $_.Exception.Message
+    }
+
+    function Sync-VerifyReleaseManifestTree([string]$Tree) {
+        $manPath = Join-Path $Tree (Get-ProjectSystemManifestFileName)
+        $raw = Get-Content -LiteralPath $manPath -Raw -Encoding UTF8
+        $man = $raw | ConvertFrom-Json
+        $hashes = Get-ProjectSystemOrdinaryFileHashMap -Root $Tree -ExcludeRelative @((Get-ProjectSystemManifestFileName))
+        $filesObj = [ordered]@{}
+        foreach ($k in @($hashes.Keys | Sort-Object)) {
+            $filesObj[$k] = [string]$hashes[$k]
+        }
+        $man | Add-Member -NotePropertyName files -NotePropertyValue ([pscustomobject]$filesObj) -Force
+        [IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    }
+
+    function New-VerifyMutatedReleaseZip {
+        param(
+            [Parameter(Mandatory)][string]$SourceZip,
+            [Parameter(Mandatory)][string]$DestinationZip,
+            [Parameter(Mandatory)][scriptblock]$Mutate
+        )
+        $work = Join-Path $relArea ('mutate-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($SourceZip, $work)
+        & $Mutate $work
+        Sync-VerifyReleaseManifestTree -Tree $work
+        New-ProjectSystemReproducibleZip -SourceRoot $work -ZipPath $DestinationZip
+        return $work
+    }
+
+    try {
+        $isoDir = Join-Path $relArea 'empty-temp-bootstrap'
+        New-Item -ItemType Directory -Path $isoDir -Force | Out-Null
+        $isoBoot = Join-Path $isoDir 'Bootstrap-ProjectSystem.ps1'
+        Copy-Item -LiteralPath (Join-Path $sourceRoot 'Bootstrap-ProjectSystem.ps1') -Destination $isoBoot -Force
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $isoDir 'src'))) 'isolated TEMP must not have src/Distribution'
+        $isoProgram = Join-Path $relArea 'iso-must-not-exist'
+        $isoOut = & pwsh -NoProfile -File $isoBoot -Mode Install -FixtureRoot $fix100 -ProgramRoot $isoProgram -StopAfterAcquire -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "isolated bootstrap: $isoOut"
+        Assert-True ($isoOut -match 'BOOTSTRAP_PHASE=Verified') 'isolated bootstrap verifies'
+        Assert-True (-not (Test-Path -LiteralPath $isoProgram)) 'isolated bootstrap does not write ProgramRoot'
+        Write-Check -Name 'standalone bootstrap runs from empty TEMP without sibling Distribution' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'standalone bootstrap runs from empty TEMP without sibling Distribution' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $spaceRoot = Join-Path $relArea 'path with space\中文目录'
+        $spaceProgram = Join-Path $spaceRoot 'program files'
+        $spaceProjects = Join-Path $spaceRoot 'my projects'
+        $spaceDesktop = Join-Path $spaceRoot 'desktop dir'
+        $spaceLocal = Join-Path $spaceRoot 'local state'
+        New-Item -ItemType Directory -Path $spaceProjects, $spaceDesktop, $spaceLocal -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $spaceProjects $coreName) -Force | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $spaceProjects '00-Inbox\keep space.txt') -Value 'space-bytes' -Encoding utf8
+        $spaceBefore = Get-VerifyTreeHashMap $spaceProjects
+        $spaceBoot = & pwsh -NoProfile -File (Join-Path $sourceRoot 'Bootstrap-ProjectSystem.ps1') -Mode Install -FixtureRoot $fix100 -ProgramRoot $spaceProgram -ProjectsRoot $spaceProjects -DesktopPath $spaceDesktop -LocalStateRoot $spaceLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "spaced install: $spaceBoot"
+        Assert-True (Test-Path -LiteralPath (Join-Path $spaceProgram 'ProjectSystem.release.json')) 'spaced ProgramRoot published'
+        $spaceId = Get-ProjectSystemInstallIdentity -ProgramRoot $spaceProgram
+        Assert-True ($spaceId.Version -eq '1.0.0') 'spaced install is 1.0.0'
+        $spaceAfterInstall = Get-VerifyTreeHashMap $spaceProjects
+        foreach ($k in @($spaceBefore.Keys)) { Assert-True ($spaceBefore[$k] -eq $spaceAfterInstall[$k]) "projects hash after spaced install $k" }
+        $spaceUpd = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $spaceProgram -LocalStateRoot $spaceLocal -SettingsPath (Join-Path $spaceLocal 'settings.json') -FixtureRoot $fix101 -ConfirmUpdate -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "spaced update: $spaceUpd"
+        $spaceAfter = Get-ProjectSystemInstallIdentity -ProgramRoot $spaceProgram
+        Assert-True ($spaceAfter.Version -eq '1.0.1') 'spaced update lands 1.0.1'
+        $spaceAfterUpd = Get-VerifyTreeHashMap $spaceProjects
+        foreach ($k in @($spaceBefore.Keys)) { Assert-True ($spaceBefore[$k] -eq $spaceAfterUpd[$k]) "projects hash after spaced update $k" }
+        Write-Check -Name 'first install and update succeed with spaces and Chinese in all roots' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'first install and update succeed with spaces and Chinese in all roots' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $restartSettings = Join-Path $spaceLocal 'settings.json'
+        $restartProc = Start-ProjectSystemPwshProcess -ArgumentList @(
+            '-NoProfile', '-File', $launcherPath,
+            '-SelfTest',
+            '-ProgramRoot', $spaceProgram,
+            '-SettingsPath', $restartSettings
+        ) -Wait -RedirectStandardOutput -NoNewWindow
+        $restartOut = $restartProc.StandardOutput.ReadToEnd()
+        Assert-True ($restartProc.ExitCode -eq 0) "restart SelfTest exit: $restartOut"
+        Assert-True ($restartOut -match 'GUI_LOAD_OK=1') 'restart entry loads home'
+        $bootSrc = Get-Content -LiteralPath (Join-Path $sourceRoot 'Bootstrap-ProjectSystem.ps1') -Raw -Encoding UTF8
+        $launchSrc = Get-Content -LiteralPath $launcherPath -Raw -Encoding UTF8
+        $maintSrc2 = Get-Content -LiteralPath $maint -Raw -Encoding UTF8
+        Assert-True ($bootSrc -match 'ProcessStartInfo' -and $bootSrc -match 'ArgumentList\.Add') 'bootstrap uses ArgumentList.Add'
+        Assert-True ($launchSrc -match 'Start-LauncherFormalUpdateProcess' -and $launchSrc -match 'ArgumentList\.Add') 'launcher update start uses ArgumentList.Add'
+        Assert-True ($maintSrc2 -match 'Start-ProjectSystemPwshProcess') 'maintenance restart uses the per-argument helper'
+        Write-Check -Name 'restart entry and handoff use ProcessStartInfo ArgumentList for spaced paths' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'restart entry and handoff use ProcessStartInfo ArgumentList for spaced paths' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $dualA = Join-Path $relArea 'dual-a'
+        $dualB = Join-Path $relArea 'dual-b'
+        New-Item -ItemType Directory -Path $dualA, $dualB -Force | Out-Null
+        $null = & pwsh -NoProfile -File $buildScript -Version '1.0.0' -SourceRoot $sourceRoot -OutputDirectory $dualA
+        $null = & pwsh -NoProfile -File $buildScript -Version '1.0.0' -SourceRoot $sourceRoot -OutputDirectory $dualB
+        $hashA = (Get-FileHash -LiteralPath (Join-Path $dualA 'ProjectSystem-v1.0.0.zip') -Algorithm SHA256).Hash
+        $hashB = (Get-FileHash -LiteralPath (Join-Path $dualB 'ProjectSystem-v1.0.0.zip') -Algorithm SHA256).Hash
+        Assert-True ($hashA -eq $hashB) "dual-build ZIP hashes differ: $hashA vs $hashB"
+        Assert-True (Test-Path -LiteralPath (Join-Path $dualA 'Bootstrap-ProjectSystem.ps1')) 'build emits standalone bootstrap asset'
+        $bytesA = [IO.File]::ReadAllBytes((Join-Path $dualA 'ProjectSystem-v1.0.0.zip'))
+        $bytesB = [IO.File]::ReadAllBytes((Join-Path $dualB 'ProjectSystem-v1.0.0.zip'))
+        Assert-True ($bytesA.Length -eq $bytesB.Length) 'dual-build ZIP lengths'
+        $same = $true
+        for ($i = 0; $i -lt $bytesA.Length; $i++) {
+            if ($bytesA[$i] -ne $bytesB[$i]) { $same = $false; break }
+        }
+        Assert-True $same 'dual-build ZIP bytes must be identical'
+        Write-Check -Name 'two consecutive 1.0.0 builds produce identical ZIP bytes and SHA-256' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'two consecutive 1.0.0 builds produce identical ZIP bytes and SHA-256' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $zeroArea = Join-Path $relArea 'zero-residue'
+        $zeroProgram = Join-Path $zeroArea 'program'
+        $zeroDesktop = Join-Path $zeroArea 'desktop'
+        $zeroLocal = Join-Path $zeroArea 'local'
+        $missingProjects = Join-Path $zeroArea 'does-not-exist'
+        New-Item -ItemType Directory -Path $zeroDesktop, $zeroLocal -Force | Out-Null
+        $zeroOut = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $zeroProgram -ProjectsRoot $missingProjects -DesktopPath $zeroDesktop -LocalStateRoot $zeroLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) "invalid projects must fail: $zeroOut"
+        Assert-True (-not (Test-Path -LiteralPath $zeroProgram)) 'invalid ProjectsRoot must not publish ProgramRoot'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $zeroLocal 'settings.json'))) 'invalid ProjectsRoot must not write settings'
+        Assert-True (@(Get-ChildItem -LiteralPath $zeroDesktop -Force).Count -eq 0) 'invalid ProjectsRoot must not write shortcuts'
+        Write-Check -Name 'invalid ProjectsRoot leaves no ProgramRoot settings or shortcuts' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'invalid ProjectsRoot leaves no ProgramRoot settings or shortcuts' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $emptyProg = Join-Path $relArea 'preexisting-empty-program'
+        New-Item -ItemType Directory -Path $emptyProg -Force | Out-Null
+        $emptyDesk = Join-Path $relArea 'empty-desk'
+        $emptyLocal = Join-Path $relArea 'empty-local'
+        $emptyProj = Join-Path $relArea 'empty-proj'
+        New-Item -ItemType Directory -Path $emptyDesk, $emptyLocal, $emptyProj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $emptyProj $coreName) -Force | Out-Null
+        }
+        $emptyOut = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $emptyProg -ProjectsRoot $emptyProj -DesktopPath $emptyDesk -LocalStateRoot $emptyLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) "empty ProgramRoot must refuse: $emptyOut"
+        Assert-True ($emptyOut -match '无法证明|拒绝覆盖|already exists') 'empty dir fail-closed message'
+        Assert-True ((@(Get-ChildItem -LiteralPath $emptyProg -Force).Count) -eq 0) 'empty ProgramRoot stays empty'
+        Write-Check -Name 'pre-existing empty ProgramRoot is fail-closed and stays empty' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'pre-existing empty ProgramRoot is fail-closed and stays empty' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $racePayload = Join-Path $relArea 'race-payload'
+        if (Test-Path $racePayload) { Remove-Item $racePayload -Recurse -Force }
+        Copy-Item -LiteralPath $payload100 -Destination $racePayload -Recurse -Force
+        $own = Join-Path $racePayload 'src\Distribution\Ownership.ps1'
+        $ownSrc = Get-Content -LiteralPath $own -Raw -Encoding UTF8
+        $raceDest = Join-Path $relArea 'race-program'
+        $inject = @"
+New-Item -ItemType Directory -Path '$raceDest' -Force | Out-Null
+Set-Content -LiteralPath (Join-Path '$raceDest' 'foreign.txt') -Value 'intruder' -Encoding utf8
+"@
+        Assert-True ($ownSrc.Contains('# === PROJECTSYSTEM_BEFORE_PROGRAM_MOVE ===')) 'publish needle present'
+        $ownSrc = $ownSrc.Replace('# === PROJECTSYSTEM_BEFORE_PROGRAM_MOVE ===', $inject)
+        [IO.File]::WriteAllText($own, $ownSrc, [Text.UTF8Encoding]::new($false))
+        Sync-VerifyReleaseManifestTree -Tree $racePayload
+        $raceDesk = Join-Path $relArea 'race-desk'
+        $raceLocal = Join-Path $relArea 'race-local'
+        $raceProj = Join-Path $relArea 'race-proj'
+        New-Item -ItemType Directory -Path $raceDesk, $raceLocal, $raceProj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $raceProj $coreName) -Force | Out-Null
+        }
+        $raceOut = & pwsh -NoProfile -File (Join-Path $racePayload 'Install-ProjectSystem.ps1') -PayloadRoot $racePayload -ProgramRoot $raceDest -ProjectsRoot $raceProj -DesktopPath $raceDesk -LocalStateRoot $raceLocal -Confirmed *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) "race publish must fail: $raceOut"
+        Assert-True (Test-Path -LiteralPath (Join-Path $raceDest 'foreign.txt')) 'foreign object remains'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $raceDest 'foreign.txt') -Raw) -match 'intruder') 'foreign bytes unchanged'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $raceDest 'ProjectSystem.psm1'))) 'race must not publish over the foreign directory'
+        Write-Check -Name 'first-publish race window does not overwrite a later foreign ProgramRoot' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'first-publish race window does not overwrite a later foreign ProgramRoot' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $schemaArea = Join-Path $relArea 'schema-fixtures'
+        New-Item -ItemType Directory -Path $schemaArea -Force | Out-Null
+        $zip12 = Join-Path $schemaArea 'ProjectSystem-v1.0.1-schema2.zip'
+        $null = New-VerifyMutatedReleaseZip -SourceZip $zip101 -DestinationZip $zip12 -Mutate {
+            param($tree)
+            $manPath = Join-Path $tree (Get-ProjectSystemManifestFileName)
+            $man = Get-Content -LiteralPath $manPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $man.localStateSchemaVersion = 2
+            [IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        }
+        $fix12 = Join-Path $schemaArea 'fixture-12'
+        $null = New-VerifyReleaseFixture -FixtureRoot $fix12 -ZipPath $zip12 -Version '1.0.1' -ReleaseId 1401 -AssetId 2401
+        $s12Prog = Join-Path $schemaArea 'prog-12'
+        $s12Local = Join-Path $schemaArea 'local-12'
+        $s12Desk = Join-Path $schemaArea 'desk-12'
+        $s12Proj = Join-Path $schemaArea 'proj-12'
+        New-Item -ItemType Directory -Path $s12Desk, $s12Local, $s12Proj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $s12Proj $coreName) -Force | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $s12Proj '10-Active\sentinel-12.txt') -Value 'schema-12' -Encoding utf8
+        $s12Before = Get-VerifyTreeHashMap $s12Proj
+        $null = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $s12Prog -ProjectsRoot $s12Proj -DesktopPath $s12Desk -LocalStateRoot $s12Local -Confirmed
+        Assert-True ($LASTEXITCODE -eq 0) 'schema fixture base install'
+        $s12Upd = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $s12Prog -LocalStateRoot $s12Local -FixtureRoot $fix12 -ConfirmUpdate -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "schema 1→2 update: $s12Upd"
+        Assert-True (Test-Path -LiteralPath (Join-Path $s12Local 'local-state.schema')) '1→2 migrator wrote marker'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $s12Local 'local-state.schema') -Raw).Trim() -eq '2') 'marker is 2'
+        $s12After = Get-VerifyTreeHashMap $s12Proj
+        foreach ($k in @($s12Before.Keys)) { Assert-True ($s12Before[$k] -eq $s12After[$k]) "projects hash schema12 $k" }
+        Write-Check -Name 'target schema 1 to 2 migrator actually runs and leaves ProjectsRoot unchanged' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'target schema 1 to 2 migrator actually runs and leaves ProjectsRoot unchanged' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $zipMissing = Join-Path $schemaArea 'ProjectSystem-v1.0.1-missing12.zip'
+        $null = New-VerifyMutatedReleaseZip -SourceZip $zip101 -DestinationZip $zipMissing -Mutate {
+            param($tree)
+            $manPath = Join-Path $tree (Get-ProjectSystemManifestFileName)
+            $man = Get-Content -LiteralPath $manPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $man.localStateSchemaVersion = 2
+            [IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+            $mig = Join-Path $tree 'src\Distribution\Migrations.ps1'
+            [IO.File]::WriteAllText($mig, "function Invoke-ProjectSystemLocalStateMigrate_PLACEHOLDER { }`r`n", [Text.UTF8Encoding]::new($false))
+        }
+        $fixMissing = Join-Path $schemaArea 'fixture-missing12'
+        $null = New-VerifyReleaseFixture -FixtureRoot $fixMissing -ZipPath $zipMissing -Version '1.0.1' -ReleaseId 1402 -AssetId 2402
+        $missProg = Join-Path $schemaArea 'prog-missing'
+        $missLocal = Join-Path $schemaArea 'local-missing'
+        $missDesk = Join-Path $schemaArea 'desk-missing'
+        $missProj = Join-Path $schemaArea 'proj-missing'
+        New-Item -ItemType Directory -Path $missDesk, $missLocal, $missProj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $missProj $coreName) -Force | Out-Null
+        }
+        $null = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $missProg -ProjectsRoot $missProj -DesktopPath $missDesk -LocalStateRoot $missLocal -Confirmed
+        $preProg = Get-VerifyTreeHashMap $missProg
+        $preLocal = Get-VerifyTreeHashMap $missLocal
+        $missOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $missProg -LocalStateRoot $missLocal -FixtureRoot $fixMissing -ConfirmUpdate -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) "missing 1→2 must refuse: $missOut"
+        Assert-True ($missOut -match 'Missing continuous local-state migration|缺少连续') 'missing migrator message'
+        $postProg = Get-VerifyTreeHashMap $missProg
+        $postLocal = Get-VerifyTreeHashMap $missLocal
+        foreach ($k in @($preProg.Keys)) { Assert-True ($preProg[$k] -eq $postProg[$k]) "program unchanged missing12 $k" }
+        foreach ($k in @($preLocal.Keys)) { Assert-True ($preLocal[$k] -eq $postLocal[$k]) "local unchanged missing12 $k" }
+        Write-Check -Name 'missing 1 to 2 migrator refuses before backup or publish' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'missing 1 to 2 migrator refuses before backup or publish' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $zipProto = Join-Path $schemaArea 'ProjectSystem-v1.0.1-proto2.zip'
+        $null = New-VerifyMutatedReleaseZip -SourceZip $zip101 -DestinationZip $zipProto -Mutate {
+            param($tree)
+            $manPath = Join-Path $tree (Get-ProjectSystemManifestFileName)
+            $man = Get-Content -LiteralPath $manPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $man.updateProtocolVersion = 2
+            [IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        }
+        $fixProto = Join-Path $schemaArea 'fixture-proto2'
+        $null = New-VerifyReleaseFixture -FixtureRoot $fixProto -ZipPath $zipProto -Version '1.0.1' -ReleaseId 1403 -AssetId 2403
+        $protoOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $missProg -LocalStateRoot $missLocal -FixtureRoot $fixProto -ConfirmUpdate -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) "protocol 2 must refuse: $protoOut"
+        Assert-True ($protoOut -match 'newer than this bootstrap|新版 bootstrap|update protocol 2') 'protocol-too-new message'
+        $zipMin = Join-Path $schemaArea 'ProjectSystem-v1.0.1-minhigh.zip'
+        $null = New-VerifyMutatedReleaseZip -SourceZip $zip101 -DestinationZip $zipMin -Mutate {
+            param($tree)
+            $manPath = Join-Path $tree (Get-ProjectSystemManifestFileName)
+            $man = Get-Content -LiteralPath $manPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $man.minimumDirectUpgradeVersion = '9.0.0'
+            [IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        }
+        $fixMin = Join-Path $schemaArea 'fixture-minhigh'
+        $null = New-VerifyReleaseFixture -FixtureRoot $fixMin -ZipPath $zipMin -Version '1.0.1' -ReleaseId 1404 -AssetId 2404
+        $minOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $missProg -LocalStateRoot $missLocal -FixtureRoot $fixMin -ConfirmUpdate -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) "high minDirect must refuse: $minOut"
+        Assert-True ($minOut -match 'minimumDirectUpgradeVersion 9.0.0|below target') 'min-upgrade message'
+        Write-Check -Name 'target protocol too new and minimumDirectUpgradeVersion too high refuse before write' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'target protocol too new and minimumDirectUpgradeVersion too high refuse before write' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $readme2 = Get-Content -LiteralPath (Join-Path $sourceRoot 'README.md') -Raw -Encoding UTF8
+        Assert-True ($readme2 -match [regex]::Escape("Invoke-WebRequest 'https://github.com/issacsmit/ProjectSystem/releases/latest/download/Bootstrap-ProjectSystem.ps1'")) 'README one-liner downloads bootstrap asset'
+        Assert-True ($readme2 -match [regex]::Escape("pwsh -NoProfile -File `$p -Mode Install")) 'README one-liner runs the TEMP script'
+        $progSrc = Get-Content -LiteralPath $maint -Raw -Encoding UTF8
+        Assert-True ($progSrc -match 'lblMaintainProgress' -and $progSrc -match '更新成功' -and $progSrc -match '更新失败') 'ShowProgress has visible status and result'
+        $hsSrc = Get-Content -LiteralPath $launcherPath -Raw -Encoding UTF8
+        Assert-True ($hsSrc -match 'HandshakePath' -and $hsSrc -match 'Read-LauncherUpdateHandshake') 'launcher waits for handshake'
+        Assert-True ($hsSrc -notmatch 'Start-Process -FilePath \(Get-Command pwsh') 'launcher update no longer uses Start-Process ArgumentList string array'
+        Write-Check -Name 'README one-liner and update handshake/progress UX are present' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'README one-liner and update handshake/progress UX are present' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $protoArea = Join-Path $relArea 'coherent-proto2'
+        New-Item -ItemType Directory -Path $protoArea -Force | Out-Null
+        $zipProto2 = Join-Path $protoArea 'ProjectSystem-v1.0.1-coherent-proto2.zip'
+        $null = New-VerifyMutatedReleaseZip -SourceZip $zip101 -DestinationZip $zipProto2 -Mutate {
+            param($tree)
+            $manPath = Join-Path $tree (Get-ProjectSystemManifestFileName)
+            $man = Get-Content -LiteralPath $manPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $man.updateProtocolVersion = 2
+            [IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+            $constPath = Join-Path $tree 'src\Distribution\Constants.ps1'
+            $constSrc = Get-Content -LiteralPath $constPath -Raw -Encoding UTF8
+            $constSrc2 = [regex]::Replace($constSrc, '(function\s+Get-ProjectSystemUpdateProtocolVersion\s*\{(?:.|\n)*?return\s+)1(\s*\})', '${1}2${2}')
+            Assert-True ($constSrc2 -ne $constSrc -and $constSrc2 -match 'Get-ProjectSystemUpdateProtocolVersion[\s\S]*return 2') 'coherent proto fixture must change Constants.ps1'
+            [IO.File]::WriteAllText($constPath, $constSrc2, [Text.UTF8Encoding]::new($false))
+        }
+        $fixProto2 = Join-Path $protoArea 'fixture'
+        $null = New-VerifyReleaseFixture -FixtureRoot $fixProto2 -ZipPath $zipProto2 -Version '1.0.1' -ReleaseId 1502 -AssetId 2502
+        $cpProg = Join-Path $protoArea 'program'
+        $cpLocal = Join-Path $protoArea 'local'
+        $cpDesk = Join-Path $protoArea 'desk'
+        $cpProj = Join-Path $protoArea 'projects'
+        New-Item -ItemType Directory -Path $cpDesk, $cpLocal, $cpProj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $cpProj $coreName) -Force | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $cpProj '10-Active\keep.txt') -Value 'proto-keep' -Encoding utf8
+        $null = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $cpProg -ProjectsRoot $cpProj -DesktopPath $cpDesk -LocalStateRoot $cpLocal -Confirmed
+        $preP = Get-VerifyTreeHashMap $cpProg
+        $preL = Get-VerifyTreeHashMap $cpLocal
+        $preJ = Get-VerifyTreeHashMap $cpProj
+        $cpOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $cpProg -LocalStateRoot $cpLocal -FixtureRoot $fixProto2 -ConfirmUpdate -Json *>&1 | Out-String
+        $cpCode = $LASTEXITCODE
+        $afterId = Get-ProjectSystemInstallIdentity -ProgramRoot $cpProg
+        $postP = Get-VerifyTreeHashMap $cpProg
+        $postL = Get-VerifyTreeHashMap $cpLocal
+        $postJ = Get-VerifyTreeHashMap $cpProj
+        Assert-True ($cpCode -ne 0) "COHERENT_PROTO_UPDATE_EXIT=$cpCode out=$cpOut"
+        Assert-True ($afterId.Version -eq '1.0.0') "COHERENT_PROTO_AFTER=$($afterId.Version)"
+        Assert-True ($cpOut -match 'newer than this bootstrap|新版 Bootstrap|update protocol 2') 'coherent proto2 must be refused by current maintenance'
+        foreach ($k in @($preP.Keys)) { Assert-True ($preP[$k] -eq $postP[$k]) "program hash proto2 $k" }
+        foreach ($k in @($preL.Keys)) { Assert-True ($preL[$k] -eq $postL[$k]) "local hash proto2 $k" }
+        foreach ($k in @($preJ.Keys)) { Assert-True ($preJ[$k] -eq $postJ[$k]) "projects hash proto2 $k" }
+        $bootSrc = Get-Content -LiteralPath (Join-Path $sourceRoot 'Bootstrap-ProjectSystem.ps1') -Raw -Encoding UTF8
+        Assert-True ($bootSrc -match 'ProjectSystem-Maintenance.ps1') 'standalone bootstrap still hands off to payload Maintenance'
+        Write-Check -Name 'coherent protocol 2 package is refused by current maintenance before any write' -Ok $true -Detail "COHERENT_PROTO_UPDATE_EXIT=$cpCode COHERENT_PROTO_AFTER=$($afterId.Version) COHERENT_PROTO_REFUSED=True"
+    }
+    catch {
+        Write-Check -Name 'coherent protocol 2 package is refused by current maintenance before any write' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $swapArea = Join-Path $relArea 'swap-after-publish'
+        $swapPayload = Join-Path $swapArea 'payload'
+        $swapProg = Join-Path $swapArea 'program'
+        $swapAside = Join-Path $swapArea 'program-aside'
+        $swapDesk = Join-Path $swapArea 'desk'
+        $swapLocal = Join-Path $swapArea 'local'
+        $swapProj = Join-Path $swapArea 'projects'
+        New-Item -ItemType Directory -Path $swapDesk, $swapLocal, $swapProj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $swapProj $coreName) -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $payload100 -Destination $swapPayload -Recurse -Force
+        $instSrcPath = Join-Path $swapPayload 'Install-ProjectSystem.ps1'
+        $instSrc = Get-Content -LiteralPath $instSrcPath -Raw -Encoding UTF8
+        Assert-True ($instSrc.Contains('# === PROJECTSYSTEM_AFTER_PROGRAM_PUBLISH ===')) 'after-publish needle present'
+        $inject = @"
+Move-Item -LiteralPath `$ProgramRoot -Destination '$swapAside' -Force
+New-Item -ItemType Directory -Path `$ProgramRoot -Force | Out-Null
+Set-Content -LiteralPath (Join-Path `$ProgramRoot 'foreign.txt') -Value 'swap-foreign-bytes' -Encoding utf8
+throw 'injected post-publish swap failure'
+"@
+        $instSrc = $instSrc.Replace('# === PROJECTSYSTEM_AFTER_PROGRAM_PUBLISH ===', $inject)
+        [IO.File]::WriteAllText($instSrcPath, $instSrc, [Text.UTF8Encoding]::new($false))
+        Sync-VerifyReleaseManifestTree -Tree $swapPayload
+        $swapOut = & pwsh -NoProfile -File $instSrcPath -PayloadRoot $swapPayload -ProgramRoot $swapProg -ProjectsRoot $swapProj -DesktopPath $swapDesk -LocalStateRoot $swapLocal -Confirmed *>&1 | Out-String
+        $swapCode = $LASTEXITCODE
+        $foreignPath = Join-Path $swapProg 'foreign.txt'
+        $foreignExists = Test-Path -LiteralPath $foreignPath -PathType Leaf
+        $foreignBytes = if ($foreignExists) { Get-Content -LiteralPath $foreignPath -Raw -Encoding UTF8 } else { '' }
+        Assert-True ($swapCode -ne 0) "SWAP_CLEANUP_EXIT=$swapCode out=$swapOut"
+        Assert-True $foreignExists 'SWAP_FOREIGN_SURVIVES'
+        Assert-True (Test-Path -LiteralPath $swapProg) 'SWAP_FOREIGN_DIR_EXISTS'
+        Assert-True ($foreignBytes -match 'swap-foreign-bytes') 'foreign.txt bytes must be unchanged'
+        Assert-True ($instSrc -notmatch 'Remove-Item -LiteralPath \$ProgramRoot -Recurse') 'installer must not recurse-delete ProgramRoot on catch'
+        Write-Check -Name 'post-publish ProgramRoot swap does not recurse-delete a foreign replacement' -Ok $true -Detail "SWAP_CLEANUP_EXIT=$swapCode SWAP_FOREIGN_SURVIVES=$foreignExists SWAP_FOREIGN_DIR_EXISTS=$([bool](Test-Path $swapProg))"
+    }
+    catch {
+        Write-Check -Name 'post-publish ProgramRoot swap does not recurse-delete a foreign replacement' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $rbArea = Join-Path $relArea 'restore-fail'
+        $rbProg = Join-Path $rbArea 'program'
+        $rbLocal = Join-Path $rbArea 'local'
+        $rbDesk = Join-Path $rbArea 'desk'
+        $rbProj = Join-Path $rbArea 'projects'
+        $rbBackup = Join-Path $rbArea 'backup-keep'
+        New-Item -ItemType Directory -Path $rbDesk, $rbLocal, $rbProj, $rbBackup -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $rbProj $coreName) -Force | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $rbProj '00-Inbox\root.txt') -Value 'projects-stay' -Encoding utf8
+        $null = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $rbProg -ProjectsRoot $rbProj -DesktopPath $rbDesk -LocalStateRoot $rbLocal -Confirmed
+        $preProg = Get-VerifyTreeHashMap $rbProg
+        $preLocal = Get-VerifyTreeHashMap $rbLocal
+        $preProj = Get-VerifyTreeHashMap $rbProj
+        $env:PROJECTSYSTEM_TEST_FAIL_PHASE = 'selftest'
+        $env:PROJECTSYSTEM_TEST_FAIL_RESTORE = '1'
+        $rbOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $rbProg -LocalStateRoot $rbLocal -FixtureRoot $fix101 -BackupRoot $rbBackup -ConfirmUpdate -Json *>&1 | Out-String
+        $rbCode = $LASTEXITCODE
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_PHASE -ErrorAction SilentlyContinue
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_RESTORE -ErrorAction SilentlyContinue
+        Assert-True ($rbCode -ne 0) "restore-fail exit=$rbCode out=$rbOut"
+        Assert-True ($rbOut -match '"status":"RollbackFailed"' -or $rbOut -match 'ROLLBACK-FAILED') 'must report RollbackFailed'
+        Assert-True ($rbOut -match '"backupPath":' ) 'result includes backupPath'
+        $progBak = @(Get-ChildItem -LiteralPath $rbBackup -Directory | Where-Object { $_.Name -like 'program-*' } | Select-Object -First 1)
+        $localBak = @(Get-ChildItem -LiteralPath $rbBackup -Directory | Where-Object { $_.Name -like 'local-state-*' } | Select-Object -First 1)
+        Assert-True ($null -ne $progBak -and (Test-Path -LiteralPath $progBak.FullName)) 'program backup remains'
+        Assert-True ($null -ne $localBak -and (Test-Path -LiteralPath $localBak.FullName)) 'local-state backup remains'
+        $bakProg = Get-VerifyTreeHashMap $progBak.FullName
+        $bakLocal = Get-VerifyTreeHashMap $localBak.FullName
+        foreach ($k in @($preProg.Keys)) { Assert-True ($bakProg[$k] -eq $preProg[$k]) "backup program hash $k" }
+        foreach ($k in @($preLocal.Keys)) { Assert-True ($bakLocal[$k] -eq $preLocal[$k]) "backup local hash $k" }
+        $postProj = Get-VerifyTreeHashMap $rbProj
+        foreach ($k in @($preProj.Keys)) { Assert-True ($preProj[$k] -eq $postProj[$k]) "projects hash restore-fail $k" }
+        $defaultBak = Get-ProjectSystemDefaultUpdateBackupRoot
+        $wantBak = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'ProjectSystem-UpdateBackups'))
+        Assert-True ($defaultBak.Equals($wantBak, [StringComparison]::OrdinalIgnoreCase)) 'default backup root is LOCALAPPDATA ProjectSystem-UpdateBackups'
+        Write-Check -Name 'SelfTest plus restore failure keeps BackupPath and pre-update backup hashes' -Ok $true -Detail "exit=$rbCode backup=$rbBackup"
+    }
+    catch {
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_PHASE -ErrorAction SilentlyContinue
+        Remove-Item Env:PROJECTSYSTEM_TEST_FAIL_RESTORE -ErrorAction SilentlyContinue
+        Write-Check -Name 'SelfTest plus restore failure keeps BackupPath and pre-update backup hashes' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $isoArea = Join-Path $relArea 'backup-isolation'
+        $isoProg = Join-Path $isoArea 'program'
+        $isoLocal = Join-Path $isoArea 'local'
+        $isoDesk = Join-Path $isoArea 'desk'
+        $isoProj = Join-Path $isoArea 'projects'
+        New-Item -ItemType Directory -Path $isoDesk, $isoLocal, $isoProj -Force | Out-Null
+        foreach ($coreName in @('00-Inbox', '10-Active', '90-Archive', '_Templates')) {
+            New-Item -ItemType Directory -Path (Join-Path $isoProj $coreName) -Force | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $isoProj '00-Inbox\keep-iso.txt') -Value 'iso-bytes' -Encoding utf8
+        $null = & pwsh -NoProfile -File (Join-Path $payload100 'Install-ProjectSystem.ps1') -PayloadRoot $payload100 -ProgramRoot $isoProg -ProjectsRoot $isoProj -DesktopPath $isoDesk -LocalStateRoot $isoLocal -Confirmed
+        Assert-True ($LASTEXITCODE -eq 0) 'isolation fixture install'
+        $preP = Get-VerifyTreeHashMap $isoProg
+        $preL = Get-VerifyTreeHashMap $isoLocal
+        $preJ = Get-VerifyTreeHashMap $isoProj
+        $preNames = Get-VerifyAllRelatives $isoProj
+        $cases = @(
+            @{ Name = 'equal'; Path = $isoProj },
+            @{ Name = 'missing-child'; Path = (Join-Path (Join-Path $isoProj 'no-such-parent') 'backups') },
+            @{ Name = 'ancestor'; Path = $isoArea },
+            @{ Name = 'inbox'; Path = (Join-Path $isoProj '00-Inbox') }
+        )
+        foreach ($case in $cases) {
+            $missingParent = Join-Path $isoProj 'no-such-parent'
+            Assert-True (-not (Test-Path -LiteralPath $missingParent)) "precheck parent must not exist before $($case.Name)"
+            $out = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $isoProg -LocalStateRoot $isoLocal -SettingsPath (Join-Path $isoLocal 'settings.json') -FixtureRoot $fix101 -BackupRoot $case.Path -ConfirmUpdate -Json *>&1 | Out-String
+            Assert-True ($LASTEXITCODE -ne 0) "dangerous BackupRoot $($case.Name) must refuse: $out"
+            Assert-True ($out -match 'disjoint|ProjectsRoot|BackupRoot must be') "dangerous $($case.Name) message: $out"
+            Assert-True (-not (Test-Path -LiteralPath $missingParent)) "must not create missing parent for $($case.Name)"
+            $postP = Get-VerifyTreeHashMap $isoProg
+            $postL = Get-VerifyTreeHashMap $isoLocal
+            $postJ = Get-VerifyTreeHashMap $isoProj
+            $postNames = Get-VerifyAllRelatives $isoProj
+            foreach ($k in @($preP.Keys)) { Assert-True ($preP[$k] -eq $postP[$k]) "program hash $($case.Name) $k" }
+            foreach ($k in @($preL.Keys)) { Assert-True ($preL[$k] -eq $postL[$k]) "local hash $($case.Name) $k" }
+            foreach ($k in @($preJ.Keys)) { Assert-True ($preJ[$k] -eq $postJ[$k]) "projects hash $($case.Name) $k" }
+            Assert-True (($preNames -join '|') -eq ($postNames -join '|')) "ProjectsRoot entries changed for $($case.Name): $($postNames -join ',')"
+        }
+        Write-Check -Name 'explicit BackupRoot equal nested ancestor or inbox under ProjectsRoot is refused with zero writes' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'explicit BackupRoot equal nested ancestor or inbox under ProjectsRoot is refused with zero writes' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $savedEnv = $env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT
+        $envCases = @(
+            @{ Name = 'env-equal'; Path = $isoProj },
+            @{ Name = 'env-missing-child'; Path = (Join-Path (Join-Path $isoProj 'no-such-parent') 'backups') },
+            @{ Name = 'env-ancestor'; Path = $isoArea },
+            @{ Name = 'env-inbox'; Path = (Join-Path $isoProj '00-Inbox') }
+        )
+        foreach ($case in $envCases) {
+            $env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT = $case.Path
+            $missingParent = Join-Path $isoProj 'no-such-parent'
+            Assert-True (-not (Test-Path -LiteralPath $missingParent)) "env precheck parent must not exist before $($case.Name)"
+            $preP = Get-VerifyTreeHashMap $isoProg
+            $preL = Get-VerifyTreeHashMap $isoLocal
+            $preJ = Get-VerifyTreeHashMap $isoProj
+            $preNames = Get-VerifyAllRelatives $isoProj
+            $envOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $isoProg -LocalStateRoot $isoLocal -SettingsPath (Join-Path $isoLocal 'settings.json') -FixtureRoot $fix101 -ConfirmUpdate -Json *>&1 | Out-String
+            $envCode = $LASTEXITCODE
+            Assert-True ($envCode -ne 0) "env dangerous BackupRoot $($case.Name) must refuse: $envOut"
+            Assert-True ($envOut -match 'disjoint|ProjectsRoot|BackupRoot must be') "env dangerous $($case.Name) message: $envOut"
+            Assert-True (-not (Test-Path -LiteralPath $missingParent)) "env must not create missing parent for $($case.Name)"
+            $postJ = Get-VerifyTreeHashMap $isoProj
+            $postNames = Get-VerifyAllRelatives $isoProj
+            foreach ($k in @($preJ.Keys)) { Assert-True ($preJ[$k] -eq $postJ[$k]) "env projects hash $($case.Name) $k" }
+            Assert-True (($preNames -join '|') -eq ($postNames -join '|')) "env $($case.Name) must not add ProjectsRoot entries"
+            foreach ($k in @($preP.Keys)) { Assert-True ($preP[$k] -eq (Get-VerifyTreeHashMap $isoProg)[$k]) "env program hash $($case.Name) $k" }
+            foreach ($k in @($preL.Keys)) { Assert-True ($preL[$k] -eq (Get-VerifyTreeHashMap $isoLocal)[$k]) "env local hash $($case.Name) $k" }
+        }
+        if ([string]::IsNullOrWhiteSpace($savedEnv)) { Remove-Item Env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT -ErrorAction SilentlyContinue } else { $env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT = $savedEnv }
+        Write-Check -Name 'PROJECTSYSTEM_UPDATE_BACKUP_ROOT aimed at ProjectsRoot is refused with zero writes' -Ok $true
+    }
+    catch {
+        if (-not [string]::IsNullOrWhiteSpace($savedEnv)) { $env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT = $savedEnv } else { Remove-Item Env:PROJECTSYSTEM_UPDATE_BACKUP_ROOT -ErrorAction SilentlyContinue }
+        Write-Check -Name 'PROJECTSYSTEM_UPDATE_BACKUP_ROOT aimed at ProjectsRoot is refused with zero writes' -Ok $false -Detail $_.Exception.Message
+    }
+
+    try {
+        $okBackup = Join-Path $isoArea 'safe-backup'
+        $preJ = Get-VerifyTreeHashMap $isoProj
+        $okOut = & pwsh -NoProfile -File $maint -Action Update -ProgramRoot $isoProg -LocalStateRoot $isoLocal -SettingsPath (Join-Path $isoLocal 'settings.json') -FixtureRoot $fix101 -BackupRoot $okBackup -ConfirmUpdate -Json *>&1 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "disjoint BackupRoot must update: $okOut"
+        $after = Get-ProjectSystemInstallIdentity -ProgramRoot $isoProg
+        Assert-True ($after.Version -eq '1.0.1' -and $after.Kind -eq 'Verified') 'disjoint backup update lands 1.0.1'
+        $postJ = Get-VerifyTreeHashMap $isoProj
+        foreach ($k in @($preJ.Keys)) { Assert-True ($preJ[$k] -eq $postJ[$k]) "safe update projects hash $k" }
+        Assert-True (Test-Path -LiteralPath $okBackup) 'safe BackupRoot is created only after isolation checks'
+        Write-Check -Name 'disjoint BackupRoot still allows a successful 1.x update' -Ok $true
+    }
+    catch {
+        Write-Check -Name 'disjoint BackupRoot still allows a successful 1.x update' -Ok $false -Detail $_.Exception.Message
     }
 }
 finally {
